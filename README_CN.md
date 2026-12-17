@@ -18,6 +18,10 @@
 
 它不仅完整覆盖并增强了 *Easy New File* 的经典能力（模板新建文件、剪贴板新建文件、多格式路径拷贝、多终端与编辑器打开），还原生打通了 **AI Agent 一键引用工作流**——在 Finder 选中文件、文件夹或空白处，一键把路径或上下文投喂给 **Gemini / Antigravity、Anthropic Claude、OpenAI Codex / ChatGPT** 或任意自定义 AI Agent。
 
+<p align="center">
+  <img src="./docs/images/finder-context-menu.png" alt="FinderAgent 右键菜单与 AI Agent 投喂效果" width="900">
+</p>
+
 ## 为什么做 FinderAgent？
 
 * **本地盘、外接硬盘、SMB 网络共享盘全覆盖**：采用 **「非沙盒主程序 + 沙盒薄 FinderSync 扩展」** 架构，既合规通过 macOS `PlugInKit` 校验，又自动动态监听 `/` 与所有 `/Volumes/*`（含外接 SSD 与 `smbfs` NAS 共享盘），实际文件创建与 CLI 调度通过 `finderagent://` 交给非沙盒主程序执行，彻底告别 App Store 沙盒逐目录授权与权限报错。
@@ -58,6 +62,12 @@
 * **终端适配**：**iTerm2**（支持通过 Bundle ID `com.googlecode.iterm2` 跨路径自动定位）、**Rex**、**系统终端 (Terminal)**、**Ghostty**、**Warp**、**WezTerm**、**Kitty**。
 * **编辑器适配**：**VS Code**、**Antigravity IDE**、**Cursor**、**Zed**、**Xcode**、**Sublime Text**。
 
+### 5. 设置中心与中英文热切换（`中文 | EN`）
+
+<p align="center">
+  <img src="./docs/images/settings-preview.png" alt="FinderAgent 设置中心与中英文实时切换界面" width="840">
+</p>
+
 ---
 
 ## 安装与授权指南
@@ -70,11 +80,24 @@
    xattr -cr /Applications/FinderAgent.app
    ```
 4. 打开 **FinderAgent**。
-5. 启用 Finder 右键扩展：
-   * 在 **FinderAgent → 诊断（Diagnostics）** 点击 **打开系统扩展设置**（或手动进入 **System Settings → General → Login Items & Extensions → By Category → Finder / File Providers**），勾选 **FinderAgent Extension**。
+5. **启用 Finder 右键扩展**：
+   * 在 **FinderAgent → 诊断（Diagnostics）** 点击 **打开系统扩展设置**（或手动进入 **System Settings → General → Login Items & Extensions → By Category → Finder (`ⓘ`) / File Providers**），勾选 **FinderAgent Extension**。
    * 如旧 Finder 窗口未刷新菜单，在诊断页点一次 **重启 Finder**。
-6. *（可选，开启桌面端 AI 对话框自动 `⌘V` 粘贴）*：
-   * 在 **FinderAgent → 诊断** 点击 **开启辅助功能**（macOS 27.3 中名为 **System & App Protection Override**），点击左下角 `+` 号添加 `/Applications/FinderAgent.app` 并开启开关即可。
+
+### macOS 27.3 专属：`System & App Protection Override` 授权方法（开启 AI 对话框自动粘贴）
+
+在 **macOS 27.3** 中，苹果将原来的「隐私与安全性 → 辅助功能（Accessibility）」更名并迁移到了 **`System & App Protection Override`**。开启此权限后，右键点击 **发送到 Antigravity / ChatGPT / Claude** 即可自动切窗口并把 `@/绝对路径 ` 通过 `⌘V` 粘贴到聊天输入框中：
+
+<p align="center">
+  <img src="./docs/images/macos27-protection-override.png" alt="macOS 27.3 System and App Protection Override 授权步骤图示" width="900">
+</p>
+
+1. 打开 **FinderAgent → 诊断（Diagnostics）**，点击 **「开启辅助功能（Grant Accessibility）」**，系统会自动跳转到 **`System & App Protection Override`** 页面。
+2. 新安装的本地 App 默认不会自动出现在列表里：请点击页面**最左下角的 `+` 号**（或直接把 `/Applications/FinderAgent.app` 拖进列表区域）。
+3. 在弹出的选择框中进入 **`Applications（应用程序）`**，选中 **`FinderAgent.app`** 点击 **Open**，按提示用指纹或密码确认，并确认其权限开关已开启。
+4. 切回 **FinderAgent → 诊断（Diagnostics）** 点击 **刷新（Refresh）**，状态变为绿色 **「辅助功能已授权（支持自动 ⌘V 粘贴）」** 即完成。
+
+> **说明**：即使不开启该权限，点击桌面端 AI Agent 仍会自动把 `@/绝对路径 ` 拷贝到剪贴板并切到目标 App，手动按一次 `⌘V` 即可使用。
 
 ---
 

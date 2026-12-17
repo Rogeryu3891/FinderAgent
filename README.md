@@ -18,6 +18,10 @@
 
 It combines everything you expect from classic Finder tools like *Easy New File* (creating files from templates, copying paths, opening terminals/editors) with **one-click AI Agent referencing** — directly sending files, folders, or the current directory to **Gemini / Antigravity, Anthropic Claude, OpenAI Codex / ChatGPT**, or any custom AI Agent.
 
+<p align="center">
+  <img src="./docs/images/finder-context-menu.png" alt="FinderAgent Right-Click Context Menu and AI Agent Handoff" width="900">
+</p>
+
 ## Why FinderAgent?
 
 * **Works on Blank Folder Space, External Drives & SMB Shares**: Uses a **Non-Sandboxed Host App + Sandboxed Thin FinderSync Extension** architecture. Passes macOS `PlugInKit` requirements while dynamically monitoring `/` and all mounted `/Volumes/*` (including external SSDs and `smbfs` NAS shares), delegating file creation & CLI launches cleanly to the host app via `finderagent://`.
@@ -58,6 +62,12 @@ Right-click any **file, folder, or blank folder space** → **Send to AI Agent**
 * **Terminals**: **iTerm2** (discovered anywhere via Bundle ID `com.googlecode.iterm2`), **Rex**, **Apple Terminal**, **Ghostty**, **Warp**, **WezTerm**, **Kitty**.
 * **Editors**: **VS Code**, **Antigravity IDE**, **Cursor**, **Zed**, **Xcode**, **Sublime Text**.
 
+### 5. Settings & Live Bilingual UI (`中文 | EN`)
+
+<p align="center">
+  <img src="./docs/images/settings-preview.png" alt="FinderAgent Settings UI with Live Bilingual Toggle and AI Agent Manager" width="840">
+</p>
+
 ---
 
 ## Installation
@@ -70,11 +80,24 @@ Right-click any **file, folder, or blank folder space** → **Send to AI Agent**
    xattr -cr /Applications/FinderAgent.app
    ```
 4. Launch **FinderAgent** from Applications.
-5. Enable the Finder extension:
+5. **Enable the Finder Extension**:
    * Open **FinderAgent → Diagnostics → Open Extensions Settings** (or **System Settings → General → Login Items & Extensions → By Category → Finder (`ⓘ`)** / **File Providers**) and enable **FinderAgent Extension**.
    * Click **Relaunch Finder** if existing Finder windows haven't refreshed yet.
-6. *(Optional, for auto-paste `⌘V` into Antigravity / ChatGPT / Claude chat boxes)*:
-   * Open **FinderAgent → Diagnostics → Grant Accessibility** (on macOS 27.3: **System & App Protection Override**), click `+` at the bottom-left, and add `/Applications/FinderAgent.app`.
+
+### macOS 27.3 — System & App Protection Override Setup (Auto-Paste into AI Chat Box)
+
+On **macOS 27.3**, Apple renamed the traditional *Privacy & Security → Accessibility* pane to **`System & App Protection Override`**. Enable this once so **Send to Antigravity / ChatGPT / Claude** can automatically press `⌘V` and insert `@/abs/path ` straight into your active AI chat box:
+
+<p align="center">
+  <img src="./docs/images/macos27-protection-override.png" alt="macOS 27.3 System and App Protection Override Setup Guide" width="900">
+</p>
+
+1. Open **FinderAgent → Diagnostics** and click **Grant Accessibility** (`开启辅助功能`) — macOS 27.3 opens **System & App Protection Override**.
+2. Freshly installed local apps do not appear in the list automatically: click the **`+`** button at the **bottom-left corner** of the window (or drag `/Applications/FinderAgent.app` directly onto the list).
+3. Select **`/Applications/FinderAgent.app`**, click **Open**, confirm with Touch ID / password, and make sure **FinderAgent** is enabled.
+4. Return to **FinderAgent → Diagnostics** and click **Refresh** — the indicator turns green (**Accessibility Granted**).
+
+> **Note**: Without this permission, FinderAgent still copies `@/abs/path ` to your clipboard and switches to the AI app — you just press `⌘V` manually.
 
 ---
 
