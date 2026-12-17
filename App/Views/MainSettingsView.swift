@@ -39,6 +39,48 @@ struct MainSettingsView: View {
             }
             .padding(.horizontal, 4)
 
+            if case .available(let release) = state.updateStatus {
+                HStack(spacing: 10) {
+                    Image(systemName: "arrow.down.circle.fill")
+                        .foregroundStyle(.blue)
+                        .font(.title3)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(L10n.t(lang, zh: "发现新版本 \(release.tagName)（当前 v\(state.currentAppVersion)）", en: "Update available: \(release.tagName) (current v\(state.currentAppVersion))"))
+                            .font(.subheadline.weight(.semibold))
+                        if !release.title.isEmpty {
+                            Text(release.title)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    Spacer()
+                    Button(L10n.t(lang, zh: "查看更新日志", en: "Release Notes")) {
+                        state.openReleasePage(release)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    Button(L10n.t(lang, zh: "立即更新", en: "Install Update")) {
+                        state.installAvailableUpdate()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                }
+                .padding(10)
+                .background(Color.blue.opacity(0.10))
+                .clipShape(RoundedRectangle(cornerRadius: 10))
+            } else if case .updating(let stage) = state.updateStatus {
+                HStack(spacing: 10) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text(localizedUpdateStage(stage, lang: lang))
+                        .font(.subheadline)
+                    Spacer()
+                }
+                .padding(10)
+                .background(Color.blue.opacity(0.08))
+                .clipShape(RoundedRectangle(cornerRadius: 10))
+            }
+
             TabView {
                 GeneralTab(state: state)
                     .tabItem { Label(L10n.t(lang, zh: "通用", en: "General"), systemImage: "gearshape") }
@@ -121,8 +163,107 @@ private struct GeneralTab: View {
                         .foregroundStyle(.secondary)
                 }
             }
+
+            Section(L10n.t(lang, zh: "软件更新 (GitHub Releases)", en: "Software Updates (GitHub Releases)")) {
+                HStack {
+                    Text(L10n.t(lang, zh: "当前版本", en: "Current Version"))
+                    Spacer()
+                    Text("v\(state.currentAppVersion)")
+                        .font(.system(.body, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                }
+
+                Toggle(L10n.t(lang, zh: "自动检查 GitHub Release 更新", en: "Automatically check for GitHub Releases"), isOn: $state.config.autoCheckUpdates)
+                    .onChange(of: state.config.autoCheckUpdates) { _, _ in state.persistConfig() }
+
+                HStack(spacing: 10) {
+                    updateStatusView
+                    Spacer()
+                    Button(L10n.t(lang, zh: "查看 Releases", en: "Releases Page")) {
+                        state.openLatestReleasesPage()
+                    }
+                    Button(L10n.t(lang, zh: "检查更新", en: "Check for Updates")) {
+                        state.checkForUpdates(userInitiated: true)
+                    }
+                    .disabled(isBusy)
+
+                    if case .available = state.updateStatus {
+                        Button(L10n.t(lang, zh: "立即更新并重启", en: "Download & Install")) {
+                            state.installAvailableUpdate()
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
+                }
+            }
         }
         .formStyle(.grouped)
+    }
+
+    private var isBusy: Bool {
+        switch state.updateStatus {
+        case .checking, .updating:
+            return true
+        default:
+            return false
+        }
+    }
+
+    @ViewBuilder
+    private var updateStatusView: some View {
+        switch state.updateStatus {
+        case .idle:
+            Text(L10n.t(lang, zh: "仓库：\(state.config.githubRepo)", en: "Repo: \(state.config.githubRepo)"))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        case .checking:
+            HStack(spacing: 6) {
+                ProgressView().controlSize(.small)
+                Text(L10n.t(lang, zh: "正在检查更新...", en: "Checking for updates..."))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        case .upToDate(let latest):
+            Label(
+                L10n.t(lang, zh: "已是最新版本 (\(latest))", en: "Up to date (\(latest))"),
+                systemImage: "checkmark.circle.fill"
+            )
+            .font(.caption)
+            .foregroundStyle(Color.green)
+        case .available(let release):
+            Label(
+                L10n.t(lang, zh: "发现新版本 \(release.tagName)", en: "Update available: \(release.tagName)"),
+                systemImage: "arrow.down.circle.fill"
+            )
+            .font(.caption)
+            .foregroundStyle(Color.blue)
+        case .updating(let stage):
+            HStack(spacing: 6) {
+                ProgressView().controlSize(.small)
+                Text(localizedUpdateStage(stage, lang: lang))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        case .failed(let msg):
+            Text(L10n.t(lang, zh: "更新检查失败：\(msg)", en: "Update failed: \(msg)"))
+                .font(.caption)
+                .foregroundStyle(Color.orange)
+                .lineLimit(2)
+        }
+    }
+}
+
+private func localizedUpdateStage(_ stage: String, lang: AppLanguage) -> String {
+    switch stage {
+    case "downloading":
+        return L10n.t(lang, zh: "正在下载 GitHub Release 安装包...", en: "Downloading GitHub Release DMG...")
+    case "verifying_sha256":
+        return L10n.t(lang, zh: "正在校验 SHA-256...", en: "Verifying SHA-256 checksum...")
+    case "extracting":
+        return L10n.t(lang, zh: "正在校验签名并提取新版本...", en: "Verifying signature & extracting app...")
+    case "installing":
+        return L10n.t(lang, zh: "正在替换安装并重启 FinderAgent...", en: "Installing & relaunching FinderAgent...")
+    default:
+        return L10n.t(lang, zh: "正在更新...", en: "Updating...")
     }
 }
 

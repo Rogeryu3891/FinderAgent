@@ -28,6 +28,7 @@
 * **AI-Native 对话框直填**：支持把 `@/绝对路径 ` 一键发送到 **Antigravity、ChatGPT、Claude、Codex CLI、Claude Code、Gemini CLI、`agy`**，桌面端客户端支持自动切窗口并 `⌘V` 粘贴到聊天输入框。
 * **中英文实时热切换（`中文 | EN`）**：在主界面右上角或菜单栏一键切换，主窗口、Finder 右键一级/二级全部子菜单与系统通知同步生效，无需重启 Finder。
 * **内置诊断中心**：一眼查看 FinderSync 扩展状态、辅助功能权限、已监听挂载卷与本机探测到的 CLI 路径，提供「打开系统扩展设置」「一键重启 Finder」「一键同步配置」。
+* **GitHub Release 在线自动更新**：启动后及每 6 小时自动检测 GitHub 最新 Release，支持一键下载安装包、SHA-256 与签名校验、原子替换升级并自动重新注册 Finder 扩展。
 
 ---
 

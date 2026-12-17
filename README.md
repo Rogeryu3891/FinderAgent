@@ -28,6 +28,7 @@ It combines everything you expect from classic Finder tools like *Easy New File*
 * **Built for the AI Agent Era**: Reference any file or directory straight into **Antigravity, ChatGPT, Claude, Codex CLI, Claude Code, Gemini CLI, or `agy`** — with automatic `@path` clipboard formatting and optional **auto-paste (`⌘V`) straight into the AI chat box**.
 * **Live Bilingual Switch (`中文 | EN`)**: Switch both the Settings UI and Finder's right-click context menus (including all submenus and notifications) between Chinese and English in real time — no Finder restart required.
 * **Built-In Diagnostics**: No more guessing why a Finder extension didn't appear. Inspect extension status, monitored volumes, detected CLI paths, and Accessibility status in one screen.
+* **GitHub Releases Auto-Update**: Automatically checks GitHub Releases on launch and every 6 hours, with 1-click SHA-256 verified DMG download, signature check, atomic swap, and automatic FinderSync re-registration.
 
 ---
 

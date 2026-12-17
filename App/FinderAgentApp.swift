@@ -47,10 +47,25 @@ struct FinderAgentApp: App {
 
         MenuBarExtra("FinderAgent", systemImage: "sparkles") {
             let lang = state.config.language
+            if case .available(let release) = state.updateStatus {
+                Button(L10n.t(lang, zh: "发现新版本 \(release.tagName) — 立即更新", en: "Update to \(release.tagName)...")) {
+                    delegate.appState = state
+                    openWindow(id: "settings")
+                    NSApp.activate(ignoringOtherApps: true)
+                    state.installAvailableUpdate()
+                }
+                Divider()
+            }
             Button(L10n.t(lang, zh: "打开设置...", en: "Open Settings...")) {
                 delegate.appState = state
                 openWindow(id: "settings")
                 NSApp.activate(ignoringOtherApps: true)
+            }
+            Button(L10n.t(lang, zh: "检查更新...", en: "Check for Updates...")) {
+                delegate.appState = state
+                openWindow(id: "settings")
+                NSApp.activate(ignoringOtherApps: true)
+                state.checkForUpdates(userInitiated: true)
             }
             Button(L10n.t(lang, zh: "切换为 English", en: "切换为 简体中文")) {
                 state.toggleLanguage()

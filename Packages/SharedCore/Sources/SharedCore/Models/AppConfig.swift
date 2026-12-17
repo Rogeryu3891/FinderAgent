@@ -275,6 +275,8 @@ public struct AppConfig: Codable, Equatable, Sendable {
     public var enableUtilities: Bool
     public var agents: [AgentProfile]
     public var customTemplateNames: [String]
+    public var autoCheckUpdates: Bool
+    public var githubRepo: String
 
     public init(
         version: Int = 1,
@@ -289,7 +291,9 @@ public struct AppConfig: Codable, Equatable, Sendable {
         enableMoreCopyFormats: Bool = true,
         enableUtilities: Bool = true,
         agents: [AgentProfile] = AppConfig.defaultAgents,
-        customTemplateNames: [String] = []
+        customTemplateNames: [String] = [],
+        autoCheckUpdates: Bool = true,
+        githubRepo: String = "Rogeryu3891/FinderAgent"
     ) {
         self.version = version
         self.language = language
@@ -304,6 +308,8 @@ public struct AppConfig: Codable, Equatable, Sendable {
         self.enableUtilities = enableUtilities
         self.agents = agents
         self.customTemplateNames = customTemplateNames
+        self.autoCheckUpdates = autoCheckUpdates
+        self.githubRepo = githubRepo
     }
 
     public init(from decoder: Decoder) throws {
@@ -321,6 +327,8 @@ public struct AppConfig: Codable, Equatable, Sendable {
         enableUtilities = try c.decodeIfPresent(Bool.self, forKey: .enableUtilities) ?? true
         agents = try c.decodeIfPresent([AgentProfile].self, forKey: .agents) ?? AppConfig.defaultAgents
         customTemplateNames = try c.decodeIfPresent([String].self, forKey: .customTemplateNames) ?? []
+        autoCheckUpdates = try c.decodeIfPresent(Bool.self, forKey: .autoCheckUpdates) ?? true
+        githubRepo = try c.decodeIfPresent(String.self, forKey: .githubRepo) ?? "Rogeryu3891/FinderAgent"
     }
 
     public static let defaultAgents: [AgentProfile] = [

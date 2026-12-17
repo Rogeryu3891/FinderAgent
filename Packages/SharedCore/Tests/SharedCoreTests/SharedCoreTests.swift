@@ -118,4 +118,35 @@ struct SharedCoreTests {
                 == "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
         )
     }
+
+    @Test("UpdateService version comparison, SHA-256 parsing, asset selection, and legacy config decoding")
+    func updateServiceHelpersAndLegacyConfig() throws {
+        #expect(UpdateService.isNewerVersion(remote: "v0.2", current: "0.1"))
+        #expect(UpdateService.isNewerVersion(remote: "v0.10", current: "0.2"))
+        #expect(UpdateService.isNewerVersion(remote: "0.1.1", current: "0.1"))
+        #expect(!UpdateService.isNewerVersion(remote: "v0.1", current: "0.1"))
+        #expect(!UpdateService.isNewerVersion(remote: "0.1.0", current: "0.1"))
+        #expect(!UpdateService.isNewerVersion(remote: "0.0.9", current: "0.1"))
+
+        let shaText = "c710543204edcd2dbb39bf6881b224aa7d457a004e7b3910278db6fae2f5d342  FinderAgent-0.1-arm64.dmg\n"
+        #expect(
+            UpdateService.parseExpectedSHA256(from: shaText)
+                == "c710543204edcd2dbb39bf6881b224aa7d457a004e7b3910278db6fae2f5d342"
+        )
+        #expect(UpdateService.parseExpectedSHA256(from: "not-a-sha") == nil)
+
+        let assets: [(name: String, downloadURL: URL)] = [
+            ("FinderAgent-0.2-universal.dmg", URL(string: "https://example.com/u.dmg")!),
+            ("FinderAgent-0.2-arm64.dmg", URL(string: "https://example.com/a.dmg")!),
+            ("FinderAgent-0.2-arm64.dmg.sha256", URL(string: "https://example.com/a.dmg.sha256")!)
+        ]
+        let selected = UpdateService.selectAssets(from: assets)
+        #expect(selected.dmg?.name == "FinderAgent-0.2-arm64.dmg")
+        #expect(selected.sha256?.absoluteString == "https://example.com/a.dmg.sha256")
+
+        let legacyJSON = #"{"version":1,"menuStyle":"flat"}"#.data(using: .utf8)!
+        let decoded = try JSONDecoder().decode(AppConfig.self, from: legacyJSON)
+        #expect(decoded.autoCheckUpdates == true)
+        #expect(decoded.githubRepo == "Rogeryu3891/FinderAgent")
+    }
 }

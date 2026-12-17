@@ -1,0 +1,348 @@
+import AppKit
+import Foundation
+
+public struct ReleaseInfo: Codable, Equatable, Sendable {
+    public let tagName: String
+    public let version: String
+    public let title: String
+    public let notes: String
+    public let htmlURL: URL
+    public let dmgURL: URL?
+    public let dmgFileName: String?
+    public let sha256URL: URL?
+    public let publishedAt: String?
+
+    public init(
+        tagName: String,
+        version: String,
+        title: String,
+        notes: String,
+        htmlURL: URL,
+        dmgURL: URL?,
+        dmgFileName: String?,
+        sha256URL: URL?,
+        publishedAt: String?
+    ) {
+        self.tagName = tagName
+        self.version = version
+        self.title = title
+        self.notes = notes
+        self.htmlURL = htmlURL
+        self.dmgURL = dmgURL
+        self.dmgFileName = dmgFileName
+        self.sha256URL = sha256URL
+        self.publishedAt = publishedAt
+    }
+}
+
+public enum UpdateError: LocalizedError, Equatable, Sendable {
+    case invalidRepo
+    case httpError(Int)
+    case noReleaseFound
+    case missingDMGAsset
+    case checksumMismatch(expected: String, actual: String)
+    case mountFailed(String)
+    case invalidBundle
+    case notWritable(String)
+    case installFailed(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .invalidRepo:
+            return "Invalid GitHub repository format (expected owner/repo)."
+        case .httpError(let code):
+            return "GitHub API returned HTTP \(code)."
+        case .noReleaseFound:
+            return "No GitHub Release found for this repository."
+        case .missingDMGAsset:
+            return "Latest release does not contain a .dmg asset."
+        case .checksumMismatch(let expected, let actual):
+            return "SHA-256 checksum mismatch (expected \(expected.prefix(12))..., got \(actual.prefix(12))...)."
+        case .mountFailed(let detail):
+            return "Failed to mount update DMG: \(detail)"
+        case .invalidBundle:
+            return "Downloaded FinderAgent.app failed signature or structure verification."
+        case .notWritable(let path):
+            return "Install location is not writable: \(path)"
+        case .installFailed(let detail):
+            return "Failed to apply update: \(detail)"
+        }
+    }
+}
+
+public enum UpdateService {
+    private struct GitHubReleaseDTO: Decodable {
+        struct AssetDTO: Decodable {
+            let name: String
+            let browser_download_url: URL
+        }
+        let tag_name: String
+        let name: String?
+        let body: String?
+        let html_url: URL
+        let published_at: String?
+        let assets: [AssetDTO]
+    }
+
+    public static func normalizedVersion(_ raw: String) -> String {
+        var trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("v") || trimmed.hasPrefix("V") {
+            trimmed.removeFirst()
+        }
+        if let dash = trimmed.firstIndex(of: "-") {
+            trimmed = String(trimmed[..<dash])
+        }
+        if let plus = trimmed.firstIndex(of: "+") {
+            trimmed = String(trimmed[..<plus])
+        }
+        return trimmed
+    }
+
+    public static func isNewerVersion(remote: String, current: String) -> Bool {
+        let rParts = normalizedVersion(remote).split(separator: ".").map { Int($0) ?? 0 }
+        let cParts = normalizedVersion(current).split(separator: ".").map { Int($0) ?? 0 }
+        let maxCount = max(rParts.count, cParts.count)
+        guard maxCount > 0 else { return false }
+
+        for i in 0..<maxCount {
+            let rv = i < rParts.count ? rParts[i] : 0
+            let cv = i < cParts.count ? cParts[i] : 0
+            if rv != cv {
+                return rv > cv
+            }
+        }
+        return false
+    }
+
+    public static func parseExpectedSHA256(from text: String) -> String? {
+        let tokens = text.components(separatedBy: .whitespacesAndNewlines)
+        let hexChars = CharacterSet(charactersIn: "0123456789abcdefABCDEF")
+        for token in tokens where token.count == 64 {
+            if token.unicodeScalars.allSatisfy({ hexChars.contains($0) }) {
+                return token.lowercased()
+            }
+        }
+        return nil
+    }
+
+    public static func selectAssets(
+        from assets: [(name: String, downloadURL: URL)]
+    ) -> (dmg: (name: String, url: URL)?, sha256: URL?) {
+        let dmgCandidates = assets.filter { $0.name.lowercased().hasSuffix(".dmg") }
+        let preferredDMG = dmgCandidates.first(where: { $0.name.lowercased().contains("arm64") }) ?? dmgCandidates.first
+
+        var shaURL: URL?
+        if let dmg = preferredDMG {
+            let exactName = "\(dmg.name).sha256".lowercased()
+            shaURL = assets.first(where: { $0.name.lowercased() == exactName })?.downloadURL
+                ?? assets.first(where: { $0.name.lowercased().hasSuffix(".sha256") })?.downloadURL
+        }
+        return (preferredDMG.map { ($0.name, $0.downloadURL) }, shaURL)
+    }
+
+    public static func isValidRepoSlug(_ repo: String) -> Bool {
+        let pattern = #"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$"#
+        return repo.range(of: pattern, options: .regularExpression) != nil
+    }
+
+    public static func checkLatestRelease(
+        repo: String,
+        currentVersion: String
+    ) async throws -> (release: ReleaseInfo, isUpdateAvailable: Bool) {
+        let trimmedRepo = repo.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard isValidRepoSlug(trimmedRepo),
+              let url = URL(string: "https://api.github.com/repos/\(trimmedRepo)/releases/latest") else {
+            throw UpdateError.invalidRepo
+        }
+
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
+        request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        request.setValue("FinderAgent/\(currentVersion)", forHTTPHeaderField: "User-Agent")
+
+        let (data, response) = try await URLSession.shared.data(for: request)
+        guard let http = response as? HTTPURLResponse else {
+            throw UpdateError.httpError(-1)
+        }
+        if http.statusCode == 404 {
+            throw UpdateError.noReleaseFound
+        }
+        guard (200...299).contains(http.statusCode) else {
+            throw UpdateError.httpError(http.statusCode)
+        }
+
+        let dto = try JSONDecoder().decode(GitHubReleaseDTO.self, from: data)
+        let selected = selectAssets(from: dto.assets.map { ($0.name, $0.browser_download_url) })
+        let release = ReleaseInfo(
+            tagName: dto.tag_name,
+            version: normalizedVersion(dto.tag_name),
+            title: dto.name ?? dto.tag_name,
+            notes: dto.body ?? "",
+            htmlURL: dto.html_url,
+            dmgURL: selected.dmg?.url,
+            dmgFileName: selected.dmg?.name,
+            sha256URL: selected.sha256,
+            publishedAt: dto.published_at
+        )
+        let newer = isNewerVersion(remote: release.tagName, current: currentVersion)
+        return (release, newer)
+    }
+
+    public static func downloadAndApplyUpdate(
+        release: ReleaseInfo,
+        currentBundleURL: URL = Bundle.main.bundleURL,
+        onStage: @escaping @Sendable (String) -> Void
+    ) async throws {
+        guard let dmgURL = release.dmgURL, dmgURL.scheme?.lowercased() == "https" else {
+            throw UpdateError.missingDMGAsset
+        }
+
+        let destAppURL: URL
+        if currentBundleURL.path.hasSuffix(".app") {
+            destAppURL = currentBundleURL
+        } else {
+            destAppURL = URL(fileURLWithPath: "/Applications/FinderAgent.app")
+        }
+
+        let parentDir = destAppURL.deletingLastPathComponent().path
+        guard FileManager.default.isWritableFile(atPath: parentDir) else {
+            throw UpdateError.notWritable(parentDir)
+        }
+
+        let fm = FileManager.default
+        let stageDir = fm.temporaryDirectory.appendingPathComponent("FinderAgentUpdate-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: stageDir, withIntermediateDirectories: true)
+
+        onStage("downloading")
+        var dmgRequest = URLRequest(url: dmgURL, timeoutInterval: 120)
+        dmgRequest.setValue("FinderAgent", forHTTPHeaderField: "User-Agent")
+        let (downloadedTmp, dmgResp) = try await URLSession.shared.download(for: dmgRequest)
+        if let http = dmgResp as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+            throw UpdateError.httpError(http.statusCode)
+        }
+
+        let stagedDMG = stageDir.appendingPathComponent("FinderAgent.dmg")
+        try? fm.removeItem(at: stagedDMG)
+        try fm.moveItem(at: downloadedTmp, to: stagedDMG)
+
+        if let shaURL = release.sha256URL, shaURL.scheme?.lowercased() == "https" {
+            onStage("verifying_sha256")
+            var shaReq = URLRequest(url: shaURL, timeoutInterval: 20)
+            shaReq.setValue("FinderAgent", forHTTPHeaderField: "User-Agent")
+            let (shaData, shaResp) = try await URLSession.shared.data(for: shaReq)
+            if let http = shaResp as? HTTPURLResponse, (200...299).contains(http.statusCode),
+               let shaText = String(data: shaData, encoding: .utf8),
+               let expected = parseExpectedSHA256(from: shaText) {
+                let actual = AgentDispatcher.sha256Hex(ofFileAt: stagedDMG.path) ?? ""
+                if actual.lowercased() != expected {
+                    throw UpdateError.checksumMismatch(expected: expected, actual: actual)
+                }
+            }
+        }
+
+        onStage("extracting")
+        let mountDir = stageDir.appendingPathComponent("mnt", isDirectory: true)
+        try fm.createDirectory(at: mountDir, withIntermediateDirectories: true)
+        let attach = runSync("/usr/bin/hdiutil", arguments: ["attach", stagedDMG.path, "-nobrowse", "-readonly", "-mountpoint", mountDir.path])
+        if attach.status != 0 {
+            throw UpdateError.mountFailed(attach.stderr.isEmpty ? attach.stdout : attach.stderr)
+        }
+        defer {
+            _ = runSync("/usr/bin/hdiutil", arguments: ["detach", mountDir.path, "-quiet"])
+        }
+
+        let mountedApp = mountDir.appendingPathComponent("FinderAgent.app")
+        let mountedBin = mountedApp.appendingPathComponent("Contents/MacOS/FinderAgent")
+        let mountedExt = mountedApp.appendingPathComponent("Contents/PlugIns/FinderAgentSync.appex")
+        guard fm.fileExists(atPath: mountedBin.path), fm.fileExists(atPath: mountedExt.path) else {
+            throw UpdateError.invalidBundle
+        }
+
+        let stagedApp = stageDir.appendingPathComponent("FinderAgent.app")
+        let ditto = runSync("/usr/bin/ditto", arguments: [mountedApp.path, stagedApp.path])
+        guard ditto.status == 0 else {
+            throw UpdateError.installFailed(ditto.stderr)
+        }
+
+        _ = runSync("/usr/bin/xattr", arguments: ["-cr", stagedApp.path])
+
+        let verify = runSync("/usr/bin/codesign", arguments: ["--verify", "--deep", "--strict", stagedApp.path])
+        guard verify.status == 0 else {
+            throw UpdateError.invalidBundle
+        }
+
+        onStage("installing")
+        let scriptURL = stageDir.appendingPathComponent("apply_update.sh")
+        let script = """
+        #!/bin/zsh
+        set -euo pipefail
+        OLD_PID="$1"
+        NEW_APP="$2"
+        DEST_APP="$3"
+        STAGE_DIR="$4"
+
+        for _ in {1..25}; do
+          if ! kill -0 "$OLD_PID" 2>/dev/null; then
+            break
+          fi
+          sleep 0.2
+        done
+
+        pkill -x FinderAgentSync 2>/dev/null || true
+
+        BAK="${DEST_APP}.bak"
+        rm -rf "$BAK"
+        if [[ -e "$DEST_APP" ]]; then
+          mv "$DEST_APP" "$BAK"
+        fi
+
+        if mv "$NEW_APP" "$DEST_APP"; then
+          rm -rf "$BAK"
+        else
+          if [[ -e "$BAK" ]]; then
+            mv "$BAK" "$DEST_APP"
+          fi
+          exit 1
+        fi
+
+        /usr/bin/xattr -cr "$DEST_APP" 2>/dev/null || true
+        /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$DEST_APP" || true
+        /usr/bin/pluginkit -a "$DEST_APP/Contents/PlugIns/FinderAgentSync.appex" || true
+        /usr/bin/pluginkit -e use -i com.finderagent.app.FinderSync || true
+        /usr/bin/open "$DEST_APP"
+        rm -rf "$STAGE_DIR"
+        """
+        try script.write(to: scriptURL, atomically: true, encoding: .utf8)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: scriptURL.path)
+
+        let pid = "\(ProcessInfo.processInfo.processIdentifier)"
+        let launcher = Process()
+        launcher.executableURL = URL(fileURLWithPath: "/bin/zsh")
+        launcher.arguments = [scriptURL.path, pid, stagedApp.path, destAppURL.path, stageDir.path]
+        launcher.standardOutput = FileHandle.nullDevice
+        launcher.standardError = FileHandle.nullDevice
+        try launcher.run()
+
+        await MainActor.run {
+            NSApp.terminate(nil)
+        }
+    }
+
+    private static func runSync(_ executable: String, arguments: [String]) -> (status: Int32, stdout: String, stderr: String) {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: executable)
+        p.arguments = arguments
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+        p.standardOutput = outPipe
+        p.standardError = errPipe
+        do {
+            try p.run()
+            p.waitUntilExit()
+        } catch {
+            return (-1, "", error.localizedDescription)
+        }
+        let out = String(data: outPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        let err = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        return (p.terminationStatus, out, err)
+    }
+}
