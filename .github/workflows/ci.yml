@@ -1,0 +1,21 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build-and-test:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run SharedCore unit tests
+        working-directory: Packages/SharedCore
+        run: swift test
+
+      - name: Build FinderAgent.app & FinderAgentSync.appex
+        run: |
+          chmod +x scripts/build_local.sh
+          SKIP_INSTALL=1 ./scripts/build_local.sh

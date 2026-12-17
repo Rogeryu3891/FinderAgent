@@ -1,0 +1,36 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version (e.g. 0.2)'
+        required: true
+        default: '0.2'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run tests
+        working-directory: Packages/SharedCore
+        run: swift test
+
+      - name: Build & Package DMG
+        run: |
+          chmod +x scripts/build_local.sh scripts/package_dmg.sh
+          ./scripts/package_dmg.sh "${{ inputs.version }}"
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ inputs.version }}
+          files: |
+            dist/*.dmg
+            dist/*.sha256
+          generate_release_notes: true

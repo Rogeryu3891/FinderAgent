@@ -1,0 +1,51 @@
+name: FinderAgent
+options:
+  bundleIdPrefix: com.finderagent
+  deploymentTarget:
+    macOS: "14.0"
+  xcodeVersion: "16.0"
+
+packages:
+  SharedCore:
+    path: Packages/SharedCore
+
+targets:
+  FinderAgent:
+    type: application
+    platform: macOS
+    sources:
+      - path: App
+        excludes:
+          - Info.plist
+    info:
+      path: App/Info.plist
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.finderagent.app
+        SWIFT_VERSION: "5.9"
+        CODE_SIGN_STYLE: Automatic
+    dependencies:
+      - package: SharedCore
+      - target: FinderAgentSync
+        embed: true
+        codeSign: true
+
+  FinderAgentSync:
+    type: app-extension
+    platform: macOS
+    sources:
+      - path: FinderSyncExt
+        excludes:
+          - Info.plist
+          - FinderSyncExt.entitlements
+    info:
+      path: FinderSyncExt/Info.plist
+    entitlements:
+      path: FinderSyncExt/FinderSyncExt.entitlements
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.finderagent.app.FinderSync
+        SWIFT_VERSION: "5.9"
+        CODE_SIGN_STYLE: Automatic
+    dependencies:
+      - package: SharedCore
