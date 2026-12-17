@@ -42,17 +42,21 @@ public final class AgentDispatcher {
 
         case .copyFileContent:
             guard let first = paths.first else { return }
-            // File I/O runs off the main thread; clipboard + notification hop back.
+            // Symlink-safe bounded read off the main thread; clipboard + notification hop back.
             runInBackground {
-                let size = (try? FileManager.default.attributesOfItem(atPath: first))?[.size] as? Int ?? 0
-                guard size <= Self.maxCopyContentBytes,
-                      let data = FileManager.default.contents(atPath: first),
-                      let text = String(data: data, encoding: .utf8) else {
-                    return { self.notify(config, title: L10n.t(lang, zh: "无法拷贝内容", en: "Cannot Copy Content"), body: L10n.t(lang, zh: "目标不是 UTF-8 文本或超过 5 MB", en: "Not UTF-8 text or larger than 5 MB")) }
-                }
-                return {
-                    self.copyToClipboard(text)
-                    self.notify(config, title: L10n.t(lang, zh: "已拷贝文件内容", en: "Copied File Content"), body: PathFormatter.fileName(first))
+                switch PathFormatter.readLimitedData(atPath: first, maxBytes: Self.maxCopyContentBytes) {
+                case .ok(let data):
+                    guard let text = String(data: data, encoding: .utf8) else {
+                        return { self.notify(config, title: L10n.t(lang, zh: "无法拷贝内容", en: "Cannot Copy Content"), body: L10n.t(lang, zh: "目标不是可读 UTF-8 文本文件", en: "Target is not a readable UTF-8 text file")) }
+                    }
+                    return {
+                        self.copyToClipboard(text)
+                        self.notify(config, title: L10n.t(lang, zh: "已拷贝文件内容", en: "Copied File Content"), body: PathFormatter.fileName(first))
+                    }
+                case .exceededLimit:
+                    return { self.notify(config, title: L10n.t(lang, zh: "无法拷贝内容", en: "Cannot Copy Content"), body: L10n.t(lang, zh: "文件大小超过 5 MB 上限", en: "File exceeds 5 MB limit")) }
+                case .failed(let reason):
+                    return { self.notify(config, title: L10n.t(lang, zh: "无法拷贝内容", en: "Cannot Copy Content"), body: reason) }
                 }
             }
 
@@ -190,33 +194,91 @@ public final class AgentDispatcher {
             }
 
             let pasteText = referenceText + " "
+            var expectedChangeCount = NSPasteboard.general.changeCount
             if agent.alsoCopyReference || agent.autoPaste {
-                copyToClipboard(pasteText)
+                expectedChangeCount = copyToClipboard(pasteText)
             }
 
             if agent.autoPaste {
                 let openConfig = NSWorkspace.OpenConfiguration()
                 openConfig.activates = true
                 NSWorkspace.shared.openApplication(at: appURL, configuration: openConfig) { runningApp, _ in
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-                        runningApp?.activate(options: [.activateAllWindows])
-                        if Self.isAccessibilityTrusted() {
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
-                                Self.postCommandV()
-                            }
+                    guard let runningApp else {
+                        DispatchQueue.main.async {
                             self.notify(
                                 config,
-                                title: L10n.t(lang, zh: "已引用到 \(agentName)", en: "Inserted into \(agentName)"),
-                                body: referenceText
-                            )
-                        } else {
-                            Self.requestAccessibilityPermission()
-                            self.notify(
-                                config,
-                                title: L10n.t(lang, zh: "已拷贝 @路径并切到 \(agentName)", en: "Copied @Path & Switched to \(agentName)"),
-                                body: L10n.t(lang, zh: "按 ⌘V 粘贴；在「辅助功能」勾选 FinderAgent 后可自动粘贴", en: "Press ⌘V now; enable FinderAgent in Accessibility for auto-paste")
+                                title: L10n.t(lang, zh: "已拷贝 @路径", en: "Copied @Path"),
+                                body: L10n.t(lang, zh: "未能确认 \(agentName) 启动状态，请手动按 ⌘V 粘贴", en: "Could not confirm \(agentName) launch; press ⌘V manually")
                             )
                         }
+                        return
+                    }
+
+                    let targetPID = runningApp.processIdentifier
+                    func pollAndPaste(attempt: Int) {
+                        DispatchQueue.main.async {
+                            guard Self.isAccessibilityTrusted() else {
+                                Self.requestAccessibilityPermission()
+                                self.notify(
+                                    config,
+                                    title: L10n.t(lang, zh: "已拷贝 @路径并切到 \(agentName)", en: "Copied @Path & Switched to \(agentName)"),
+                                    body: L10n.t(lang, zh: "按 ⌘V 粘贴；在「辅助功能」勾选 FinderAgent 后可自动粘贴", en: "Press ⌘V now; enable FinderAgent in Accessibility for auto-paste")
+                                )
+                                return
+                            }
+
+                            if NSPasteboard.general.changeCount != expectedChangeCount {
+                                self.notify(
+                                    config,
+                                    title: L10n.t(lang, zh: "已取消自动粘贴", en: "Auto-Paste Cancelled"),
+                                    body: L10n.t(lang, zh: "剪贴板内容已变化，已保留当前剪贴板", en: "Clipboard changed before paste; aborted safely")
+                                )
+                                return
+                            }
+
+                            let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
+                            if frontPID == targetPID {
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+                                    guard NSWorkspace.shared.frontmostApplication?.processIdentifier == targetPID,
+                                          NSPasteboard.general.changeCount == expectedChangeCount,
+                                          Self.isAccessibilityTrusted() else {
+                                        self.notify(
+                                            config,
+                                            title: L10n.t(lang, zh: "已拷贝 @路径", en: "Copied @Path"),
+                                            body: L10n.t(lang, zh: "前台窗口已切换，请切回 \(agentName) 后按 ⌘V", en: "Focus changed; switch to \(agentName) and press ⌘V")
+                                        )
+                                        return
+                                    }
+                                    Self.postCommandV()
+                                    self.notify(
+                                        config,
+                                        title: L10n.t(lang, zh: "已引用到 \(agentName)", en: "Inserted into \(agentName)"),
+                                        body: referenceText
+                                    )
+                                }
+                                return
+                            }
+
+                            if attempt == 0 || attempt == 5 {
+                                runningApp.activate(options: [.activateAllWindows])
+                            }
+
+                            if attempt < 15 {
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.10) {
+                                    pollAndPaste(attempt: attempt + 1)
+                                }
+                            } else {
+                                self.notify(
+                                    config,
+                                    title: L10n.t(lang, zh: "已拷贝 @路径", en: "Copied @Path"),
+                                    body: L10n.t(lang, zh: "等待 \(agentName) 窗口激活超时，请手动按 ⌘V 粘贴", en: "Timed out waiting for \(agentName) focus; press ⌘V manually")
+                                )
+                            }
+                        }
+                    }
+
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                        pollAndPaste(attempt: 0)
                     }
                 }
             } else {
@@ -299,33 +361,88 @@ public final class AgentDispatcher {
         }
     }
 
-    /// Streams the file in 1 MB chunks so multi-GB files never load into memory.
-    public static func sha256Hex(ofFileAt path: String) -> String? {
-        guard let handle = FileHandle(forReadingAtPath: path) else { return nil }
+    public enum FileHashError: LocalizedError, Sendable {
+        case notFound(String)
+        case readError(String)
+        case modifiedDuringRead(String)
+
+        public var errorDescription: String? {
+            switch self {
+            case .notFound(let path):
+                return "File not found: \(path)"
+            case .readError(let reason):
+                return "File read error: \(reason)"
+            case .modifiedDuringRead(let path):
+                return "File modified while hashing: \(path)"
+            }
+        }
+    }
+
+    /// Streams the file in 1 MB chunks, failing explicitly on read errors or concurrent modifications.
+    public static func computeSHA256Hex(ofFileAt path: String) throws -> String {
+        let resolvedPath = URL(fileURLWithPath: PathFormatter.cleanPath(path)).resolvingSymlinksInPath().path
+        let fm = FileManager.default
+        let preAttrs = try fm.attributesOfItem(atPath: resolvedPath)
+        let preSize = preAttrs[.size] as? NSNumber
+        let preMTime = preAttrs[.modificationDate] as? Date
+
+        guard let handle = FileHandle(forReadingAtPath: resolvedPath) else {
+            throw FileHashError.notFound(resolvedPath)
+        }
         defer { try? handle.close() }
+
         var hasher = SHA256()
         while true {
-            guard let chunk = try? handle.read(upToCount: 1 << 20), !chunk.isEmpty else { break }
-            hasher.update(data: chunk)
+            let chunk: Data?
+            do {
+                chunk = try handle.read(upToCount: 1 << 20)
+            } catch {
+                throw FileHashError.readError(error.localizedDescription)
+            }
+            guard let data = chunk, !data.isEmpty else {
+                break
+            }
+            hasher.update(data: data)
         }
+
+        let postAttrs = try fm.attributesOfItem(atPath: resolvedPath)
+        let postSize = postAttrs[.size] as? NSNumber
+        let postMTime = postAttrs[.modificationDate] as? Date
+        if preSize != postSize || preMTime != postMTime {
+            throw FileHashError.modifiedDuringRead(resolvedPath)
+        }
+
         return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+
+    public static func sha256Hex(ofFileAt path: String) -> String? {
+        try? computeSHA256Hex(ofFileAt: path)
     }
 
     private func copySHA256(for paths: [String], config: AppConfig) {
         let lang = config.language
         runInBackground {
             var lines: [String] = []
+            var firstError: String?
             for path in paths {
+                let resolved = URL(fileURLWithPath: PathFormatter.cleanPath(path)).resolvingSymlinksInPath().path
                 var isDir: ObjCBool = false
-                guard FileManager.default.fileExists(atPath: path, isDirectory: &isDir), !isDir.boolValue,
-                      let hex = Self.sha256Hex(ofFileAt: path) else {
+                guard FileManager.default.fileExists(atPath: resolved, isDirectory: &isDir), !isDir.boolValue else {
                     continue
                 }
-                lines.append(paths.count == 1 ? hex : "\(hex)  \(PathFormatter.fileName(path))")
+                do {
+                    let hex = try Self.computeSHA256Hex(ofFileAt: resolved)
+                    lines.append(paths.count == 1 ? hex : "\(hex)  \(PathFormatter.fileName(path))")
+                } catch {
+                    if firstError == nil {
+                        firstError = error.localizedDescription
+                    }
+                }
             }
             guard !lines.isEmpty else {
+                let errMsg = firstError ?? L10n.t(lang, zh: "请选择具体文件而非文件夹", en: "Select files, not folders")
                 return {
-                    self.notify(config, title: L10n.t(lang, zh: "无法计算 SHA-256", en: "Cannot Compute SHA-256"), body: L10n.t(lang, zh: "请选择具体文件而非文件夹", en: "Select files, not folders"))
+                    self.notify(config, title: L10n.t(lang, zh: "无法计算 SHA-256", en: "Cannot Compute SHA-256"), body: errMsg)
                 }
             }
             let out = lines.joined(separator: "\n")
@@ -359,10 +476,12 @@ public final class AgentDispatcher {
         up.post(tap: .cghidEventTap)
     }
 
-    private func copyToClipboard(_ text: String) {
+    @discardableResult
+    private func copyToClipboard(_ text: String) -> Int {
         let pb = NSPasteboard.general
         pb.clearContents()
         pb.setString(text, forType: .string)
+        return pb.changeCount
     }
 
     private func notify(_ config: AppConfig, title: String, body: String) {

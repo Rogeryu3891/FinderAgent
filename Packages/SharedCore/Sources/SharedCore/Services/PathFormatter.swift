@@ -65,38 +65,120 @@ public enum PathFormatter {
         }
     }
 
-    public static func markdownContext(forPaths paths: [String], maxBytesPerFile: Int = 512 * 1024) -> String {
+    public enum LimitedReadResult: Equatable, Sendable {
+        case ok(Data)
+        case exceededLimit(limit: Int)
+        case failed(String)
+    }
+
+    /// Resolves symlinks and reads at most `maxBytes` bytes via FileHandle so large
+    /// files or symlinks to huge files never exhaust memory.
+    public static func readLimitedData(atPath path: String, maxBytes: Int) -> LimitedReadResult {
+        let resolvedPath = URL(fileURLWithPath: cleanPath(path)).resolvingSymlinksInPath().path
+        guard let handle = FileHandle(forReadingAtPath: resolvedPath) else {
+            return .failed("Cannot open file for reading.")
+        }
+        defer { try? handle.close() }
+
+        var collected = Data()
+        let chunkLimit = 64 * 1024
+        while collected.count <= maxBytes {
+            let remaining = (maxBytes + 1) - collected.count
+            let toRead = min(chunkLimit, max(1, remaining))
+            do {
+                guard let chunk = try handle.read(upToCount: toRead), !chunk.isEmpty else {
+                    break
+                }
+                collected.append(chunk)
+                if collected.count > maxBytes {
+                    return .exceededLimit(limit: maxBytes)
+                }
+            } catch {
+                return .failed(error.localizedDescription)
+            }
+        }
+        return .ok(collected)
+    }
+
+    public static func codeFence(for content: String) -> String {
+        var maxRun = 0
+        var currentRun = 0
+        for ch in content {
+            if ch == "`" {
+                currentRun += 1
+                if currentRun > maxRun {
+                    maxRun = currentRun
+                }
+            } else {
+                currentRun = 0
+            }
+        }
+        return String(repeating: "`", count: max(3, maxRun + 1))
+    }
+
+    public static func markdownContext(
+        forPaths paths: [String],
+        maxBytesPerFile: Int = 512 * 1024,
+        maxTotalBytes: Int = 8 * 1024 * 1024,
+        maxFileCount: Int = 100
+    ) -> String {
         let fm = FileManager.default
         var blocks: [String] = []
+        var totalBytes = 0
+        var processedFiles = 0
 
         for raw in paths {
+            if processedFiles >= maxFileCount {
+                blocks.append("> Reached max file limit (\(maxFileCount)). Remaining items skipped.")
+                break
+            }
+            if totalBytes >= maxTotalBytes {
+                blocks.append("> Reached total Markdown output limit (\(maxTotalBytes) bytes). Remaining items skipped.")
+                break
+            }
+
             let path = cleanPath(raw)
+            let resolvedURL = URL(fileURLWithPath: path).resolvingSymlinksInPath()
             var isDir: ObjCBool = false
-            guard fm.fileExists(atPath: path, isDirectory: &isDir) else {
+            guard fm.fileExists(atPath: resolvedURL.path, isDirectory: &isDir) else {
                 blocks.append("- `\(path)` (not found)")
                 continue
             }
 
             if isDir.boolValue {
-                let entries = (try? fm.contentsOfDirectory(atPath: path))?.sorted().prefix(50) ?? []
+                let entries = (try? fm.contentsOfDirectory(atPath: resolvedURL.path))?.sorted().prefix(50) ?? []
                 let listing = entries.map { "  - \($0)" }.joined(separator: "\n")
-                blocks.append("### Directory: `\(path)`\n\(listing.isEmpty ? "  (empty)" : listing)")
+                let block = "### Directory: `\(path)`\n\(listing.isEmpty ? "  (empty)" : listing)"
+                blocks.append(block)
+                totalBytes += block.utf8.count
+                processedFiles += 1
                 continue
             }
 
-            if let attrs = try? fm.attributesOfItem(atPath: path),
-               let size = attrs[.size] as? Int,
-               size > maxBytesPerFile {
-                blocks.append("### File: `\(path)`\n> Skipped content (\(size) bytes exceeds limit of \(maxBytesPerFile) bytes).")
-                continue
-            }
-
-            if let data = fm.contents(atPath: path),
-               let text = String(data: data, encoding: .utf8) {
-                let lang = languageHint(forPath: path)
-                blocks.append("### File: `\(path)`\n```\(lang)\n\(text)\n```")
-            } else {
-                blocks.append("### File: `\(path)`\n> Binary or non-UTF-8 file.")
+            processedFiles += 1
+            let remainingBudget = maxTotalBytes - totalBytes
+            let effectiveLimit = min(maxBytesPerFile, max(0, remainingBudget))
+            switch readLimitedData(atPath: path, maxBytes: effectiveLimit) {
+            case .ok(let data):
+                if let text = String(data: data, encoding: .utf8) {
+                    let lang = languageHint(forPath: path)
+                    let fence = codeFence(for: text)
+                    let block = "### File: `\(path)`\n\(fence)\(lang)\n\(text)\n\(fence)"
+                    blocks.append(block)
+                    totalBytes += block.utf8.count
+                } else {
+                    let block = "### File: `\(path)`\n> Binary or non-UTF-8 file."
+                    blocks.append(block)
+                    totalBytes += block.utf8.count
+                }
+            case .exceededLimit(let limit):
+                let block = "### File: `\(path)`\n> Skipped content (exceeds limit of \(limit) bytes)."
+                blocks.append(block)
+                totalBytes += block.utf8.count
+            case .failed(let reason):
+                let block = "### File: `\(path)`\n> Failed to read file: \(reason)"
+                blocks.append(block)
+                totalBytes += block.utf8.count
             }
         }
 

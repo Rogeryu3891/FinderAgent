@@ -1,5 +1,29 @@
 import Foundation
 
+private struct FailableDecodable<Base: Decodable>: Decodable {
+    let value: Base?
+    init(from decoder: Decoder) throws {
+        self.value = try? Base(from: decoder)
+    }
+}
+
+private extension KeyedDecodingContainer {
+    func decodeLossy<T: Decodable>(_ type: T.Type, forKey key: Key, default defaultValue: T) -> T {
+        guard let raw = try? decodeIfPresent(FailableDecodable<T>.self, forKey: key) else {
+            return defaultValue
+        }
+        return raw.value ?? defaultValue
+    }
+
+    func decodeLossyArray<T: Decodable>(_ type: T.Type, forKey key: Key) -> [T]? {
+        guard contains(key) else { return nil }
+        guard let wrapped = try? decode([FailableDecodable<T>].self, forKey: key) else {
+            return nil
+        }
+        return wrapped.compactMap(\.value)
+    }
+}
+
 public enum AppLanguage: String, Codable, CaseIterable, Identifiable, Sendable {
     case zhHans = "zh-Hans"
     case en = "en"
@@ -249,7 +273,7 @@ public struct AgentProfile: Codable, Equatable, Identifiable, Sendable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decodeIfPresent(String.self, forKey: .id) ?? UUID().uuidString
         name = try c.decode(String.self, forKey: .name)
-        vendor = try c.decodeIfPresent(AgentVendor.self, forKey: .vendor) ?? .custom
+        vendor = c.decodeLossy(AgentVendor.self, forKey: .vendor, default: .custom)
         iconName = try c.decodeIfPresent(String.self, forKey: .iconName) ?? "sparkles"
         mode = try c.decode(AgentActionMode.self, forKey: .mode)
         commandOrApp = try c.decodeIfPresent(String.self, forKey: .commandOrApp) ?? ""
@@ -314,21 +338,21 @@ public struct AppConfig: Codable, Equatable, Sendable {
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        version = try c.decodeIfPresent(Int.self, forKey: .version) ?? 1
-        language = try c.decodeIfPresent(AppLanguage.self, forKey: .language) ?? .zhHans
-        menuStyle = try c.decodeIfPresent(MenuStyle.self, forKey: .menuStyle) ?? .flat
-        showIcons = try c.decodeIfPresent(Bool.self, forKey: .showIcons) ?? true
-        showNotifications = try c.decodeIfPresent(Bool.self, forKey: .showNotifications) ?? true
-        defaultTerminal = try c.decodeIfPresent(TerminalKind.self, forKey: .defaultTerminal) ?? .iTerm2
-        defaultEditor = try c.decodeIfPresent(EditorKind.self, forKey: .defaultEditor) ?? .vscode
-        enabledBuiltInTemplates = try c.decodeIfPresent([BuiltInTemplate].self, forKey: .enabledBuiltInTemplates) ?? BuiltInTemplate.allCases
-        enableClipboardNewFile = try c.decodeIfPresent(Bool.self, forKey: .enableClipboardNewFile) ?? true
-        enableMoreCopyFormats = try c.decodeIfPresent(Bool.self, forKey: .enableMoreCopyFormats) ?? true
-        enableUtilities = try c.decodeIfPresent(Bool.self, forKey: .enableUtilities) ?? true
-        agents = try c.decodeIfPresent([AgentProfile].self, forKey: .agents) ?? AppConfig.defaultAgents
-        customTemplateNames = try c.decodeIfPresent([String].self, forKey: .customTemplateNames) ?? []
-        autoCheckUpdates = try c.decodeIfPresent(Bool.self, forKey: .autoCheckUpdates) ?? true
-        githubRepo = try c.decodeIfPresent(String.self, forKey: .githubRepo) ?? "Rogeryu3891/FinderAgent"
+        version = (try? c.decodeIfPresent(Int.self, forKey: .version)) ?? 1
+        language = c.decodeLossy(AppLanguage.self, forKey: .language, default: .zhHans)
+        menuStyle = c.decodeLossy(MenuStyle.self, forKey: .menuStyle, default: .flat)
+        showIcons = (try? c.decodeIfPresent(Bool.self, forKey: .showIcons)) ?? true
+        showNotifications = (try? c.decodeIfPresent(Bool.self, forKey: .showNotifications)) ?? true
+        defaultTerminal = c.decodeLossy(TerminalKind.self, forKey: .defaultTerminal, default: .iTerm2)
+        defaultEditor = c.decodeLossy(EditorKind.self, forKey: .defaultEditor, default: .vscode)
+        enabledBuiltInTemplates = c.decodeLossyArray(BuiltInTemplate.self, forKey: .enabledBuiltInTemplates) ?? BuiltInTemplate.allCases
+        enableClipboardNewFile = (try? c.decodeIfPresent(Bool.self, forKey: .enableClipboardNewFile)) ?? true
+        enableMoreCopyFormats = (try? c.decodeIfPresent(Bool.self, forKey: .enableMoreCopyFormats)) ?? true
+        enableUtilities = (try? c.decodeIfPresent(Bool.self, forKey: .enableUtilities)) ?? true
+        agents = c.decodeLossyArray(AgentProfile.self, forKey: .agents) ?? AppConfig.defaultAgents
+        customTemplateNames = (try? c.decodeIfPresent([String].self, forKey: .customTemplateNames)) ?? []
+        autoCheckUpdates = (try? c.decodeIfPresent(Bool.self, forKey: .autoCheckUpdates)) ?? true
+        githubRepo = (try? c.decodeIfPresent(String.self, forKey: .githubRepo)) ?? "Rogeryu3891/FinderAgent"
     }
 
     public static let defaultAgents: [AgentProfile] = [

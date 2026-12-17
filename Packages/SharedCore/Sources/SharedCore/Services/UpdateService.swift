@@ -40,9 +40,12 @@ public enum UpdateError: LocalizedError, Equatable, Sendable {
     case httpError(Int)
     case noReleaseFound
     case missingDMGAsset
+    case missingSHA256Asset
+    case invalidChecksumFile
     case checksumMismatch(expected: String, actual: String)
     case mountFailed(String)
     case invalidBundle
+    case bundleMetadataMismatch(String)
     case notWritable(String)
     case installFailed(String)
 
@@ -55,13 +58,19 @@ public enum UpdateError: LocalizedError, Equatable, Sendable {
         case .noReleaseFound:
             return "No GitHub Release found for this repository."
         case .missingDMGAsset:
-            return "Latest release does not contain a .dmg asset."
+            return "Latest release does not contain a valid HTTPS .dmg asset."
+        case .missingSHA256Asset:
+            return "Latest release does not contain a valid HTTPS .sha256 asset."
+        case .invalidChecksumFile:
+            return "Could not parse a valid SHA-256 digest from the .sha256 asset."
         case .checksumMismatch(let expected, let actual):
             return "SHA-256 checksum mismatch (expected \(expected.prefix(12))..., got \(actual.prefix(12))...)."
         case .mountFailed(let detail):
             return "Failed to mount update DMG: \(detail)"
         case .invalidBundle:
             return "Downloaded FinderAgent.app failed signature or structure verification."
+        case .bundleMetadataMismatch(let detail):
+            return "Downloaded bundle metadata mismatch: \(detail)"
         case .notWritable(let path):
             return "Install location is not writable: \(path)"
         case .installFailed(let detail):
@@ -71,6 +80,9 @@ public enum UpdateError: LocalizedError, Equatable, Sendable {
 }
 
 public enum UpdateService {
+    public static let expectedAppBundleID = "com.finderagent.app"
+    public static let expectedExtBundleID = "com.finderagent.app.FinderSync"
+
     private struct GitHubReleaseDTO: Decodable {
         struct AssetDTO: Decodable {
             let name: String
@@ -187,6 +199,38 @@ public enum UpdateService {
         return (release, newer)
     }
 
+    public static func verifyStagedBundleMetadata(at appURL: URL, expectedVersion: String) throws {
+        let appPlistURL = appURL.appendingPathComponent("Contents/Info.plist")
+        let extPlistURL = appURL.appendingPathComponent("Contents/PlugIns/FinderAgentSync.appex/Contents/Info.plist")
+
+        guard let appDict = NSDictionary(contentsOf: appPlistURL) as? [String: Any],
+              let appID = appDict["CFBundleIdentifier"] as? String,
+              let appVer = appDict["CFBundleShortVersionString"] as? String else {
+            throw UpdateError.bundleMetadataMismatch("Missing app Info.plist fields.")
+        }
+        guard appID == expectedAppBundleID else {
+            throw UpdateError.bundleMetadataMismatch("Unexpected app bundle ID: \(appID)")
+        }
+        let normAppVer = normalizedVersion(appVer)
+        let normExpected = normalizedVersion(expectedVersion)
+        if !normExpected.isEmpty && normAppVer != normExpected {
+            throw UpdateError.bundleMetadataMismatch("App version \(normAppVer) != release \(normExpected)")
+        }
+
+        guard let extDict = NSDictionary(contentsOf: extPlistURL) as? [String: Any],
+              let extID = extDict["CFBundleIdentifier"] as? String else {
+            throw UpdateError.bundleMetadataMismatch("Missing FinderSync Info.plist fields.")
+        }
+        guard extID == expectedExtBundleID else {
+            throw UpdateError.bundleMetadataMismatch("Unexpected extension bundle ID: \(extID)")
+        }
+    }
+
+    public static func updateLogURL() -> URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Logs/FinderAgent/update.log")
+    }
+
     public static func downloadAndApplyUpdate(
         release: ReleaseInfo,
         currentBundleURL: URL = Bundle.main.bundleURL,
@@ -194,6 +238,9 @@ public enum UpdateService {
     ) async throws {
         guard let dmgURL = release.dmgURL, dmgURL.scheme?.lowercased() == "https" else {
             throw UpdateError.missingDMGAsset
+        }
+        guard let shaURL = release.sha256URL, shaURL.scheme?.lowercased() == "https" else {
+            throw UpdateError.missingSHA256Asset
         }
 
         let destAppURL: URL
@@ -212,31 +259,45 @@ public enum UpdateService {
         let stageDir = fm.temporaryDirectory.appendingPathComponent("FinderAgentUpdate-\(UUID().uuidString)", isDirectory: true)
         try fm.createDirectory(at: stageDir, withIntermediateDirectories: true)
 
+        var handedOffToUpdater = false
+        defer {
+            if !handedOffToUpdater {
+                try? fm.removeItem(at: stageDir)
+            }
+        }
+
         onStage("downloading")
         var dmgRequest = URLRequest(url: dmgURL, timeoutInterval: 120)
         dmgRequest.setValue("FinderAgent", forHTTPHeaderField: "User-Agent")
         let (downloadedTmp, dmgResp) = try await URLSession.shared.download(for: dmgRequest)
-        if let http = dmgResp as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-            throw UpdateError.httpError(http.statusCode)
+        guard let dmgHTTP = dmgResp as? HTTPURLResponse else {
+            throw UpdateError.httpError(-1)
+        }
+        guard (200...299).contains(dmgHTTP.statusCode) else {
+            throw UpdateError.httpError(dmgHTTP.statusCode)
         }
 
         let stagedDMG = stageDir.appendingPathComponent("FinderAgent.dmg")
         try? fm.removeItem(at: stagedDMG)
         try fm.moveItem(at: downloadedTmp, to: stagedDMG)
 
-        if let shaURL = release.sha256URL, shaURL.scheme?.lowercased() == "https" {
-            onStage("verifying_sha256")
-            var shaReq = URLRequest(url: shaURL, timeoutInterval: 20)
-            shaReq.setValue("FinderAgent", forHTTPHeaderField: "User-Agent")
-            let (shaData, shaResp) = try await URLSession.shared.data(for: shaReq)
-            if let http = shaResp as? HTTPURLResponse, (200...299).contains(http.statusCode),
-               let shaText = String(data: shaData, encoding: .utf8),
-               let expected = parseExpectedSHA256(from: shaText) {
-                let actual = AgentDispatcher.sha256Hex(ofFileAt: stagedDMG.path) ?? ""
-                if actual.lowercased() != expected {
-                    throw UpdateError.checksumMismatch(expected: expected, actual: actual)
-                }
-            }
+        onStage("verifying_sha256")
+        var shaReq = URLRequest(url: shaURL, timeoutInterval: 20)
+        shaReq.setValue("FinderAgent", forHTTPHeaderField: "User-Agent")
+        let (shaData, shaResp) = try await URLSession.shared.data(for: shaReq)
+        guard let shaHTTP = shaResp as? HTTPURLResponse else {
+            throw UpdateError.httpError(-1)
+        }
+        guard (200...299).contains(shaHTTP.statusCode) else {
+            throw UpdateError.httpError(shaHTTP.statusCode)
+        }
+        guard let shaText = String(data: shaData, encoding: .utf8),
+              let expected = parseExpectedSHA256(from: shaText) else {
+            throw UpdateError.invalidChecksumFile
+        }
+        let actual = try AgentDispatcher.computeSHA256Hex(ofFileAt: stagedDMG.path)
+        if actual.lowercased() != expected {
+            throw UpdateError.checksumMismatch(expected: expected, actual: actual)
         }
 
         onStage("extracting")
@@ -264,6 +325,7 @@ public enum UpdateService {
         }
 
         _ = runSync("/usr/bin/xattr", arguments: ["-cr", stagedApp.path])
+        try verifyStagedBundleMetadata(at: stagedApp, expectedVersion: release.version)
 
         let verify = runSync("/usr/bin/codesign", arguments: ["--verify", "--deep", "--strict", stagedApp.path])
         guard verify.status == 0 else {
@@ -271,36 +333,52 @@ public enum UpdateService {
         }
 
         onStage("installing")
+        let logFile = updateLogURL()
+        try? fm.createDirectory(at: logFile.deletingLastPathComponent(), withIntermediateDirectories: true)
+
         let scriptURL = stageDir.appendingPathComponent("apply_update.sh")
         let script = """
         #!/bin/zsh
-        set -euo pipefail
+        set -uo pipefail
         OLD_PID="$1"
         NEW_APP="$2"
         DEST_APP="$3"
         STAGE_DIR="$4"
+        LOG_FILE="$5"
 
-        for _ in {1..25}; do
+        mkdir -p "$(dirname "$LOG_FILE")"
+        exec >> "$LOG_FILE" 2>&1
+        echo "=== FinderAgent update started at $(date) ==="
+
+        cleanup() {
+          rm -rf "$STAGE_DIR"
+        }
+        trap cleanup EXIT
+
+        EXITED=0
+        for _ in {1..40}; do
           if ! kill -0 "$OLD_PID" 2>/dev/null; then
+            EXITED=1
             break
           fi
           sleep 0.2
         done
+        if [[ "$EXITED" != "1" ]]; then
+          echo "ERROR: Old process PID=$OLD_PID did not exit within 8s; aborting update."
+          exit 1
+        fi
 
         pkill -x FinderAgentSync 2>/dev/null || true
 
         BAK="${DEST_APP}.bak"
         rm -rf "$BAK"
         if [[ -e "$DEST_APP" ]]; then
-          mv "$DEST_APP" "$BAK"
+          mv "$DEST_APP" "$BAK" || { echo "ERROR: Failed to move old app to backup"; exit 1; }
         fi
 
-        if mv "$NEW_APP" "$DEST_APP"; then
-          rm -rf "$BAK"
-        else
-          if [[ -e "$BAK" ]]; then
-            mv "$BAK" "$DEST_APP"
-          fi
+        if ! mv "$NEW_APP" "$DEST_APP"; then
+          echo "ERROR: Failed to move new app into place; restoring backup"
+          [[ -e "$BAK" ]] && mv "$BAK" "$DEST_APP"
           exit 1
         fi
 
@@ -309,7 +387,36 @@ public enum UpdateService {
         /usr/bin/pluginkit -a "$DEST_APP/Contents/PlugIns/FinderAgentSync.appex" || true
         /usr/bin/pluginkit -e use -i com.finderagent.app.FinderSync || true
         /usr/bin/open "$DEST_APP"
-        rm -rf "$STAGE_DIR"
+
+        HEALTHY=0
+        for _ in {1..30}; do
+          if pgrep -f "$DEST_APP/Contents/MacOS/FinderAgent" >/dev/null 2>&1; then
+            sleep 0.5
+            if pgrep -f "$DEST_APP/Contents/MacOS/FinderAgent" >/dev/null 2>&1; then
+              HEALTHY=1
+              break
+            fi
+          fi
+          sleep 0.2
+        done
+
+        if [[ "$HEALTHY" == "1" ]]; then
+          rm -rf "$BAK"
+          echo "UPDATE_SUCCESS at $(date)"
+        else
+          echo "ROLLBACK_TRIGGERED at $(date): new app failed health check"
+          pkill -f "$DEST_APP/Contents/MacOS/FinderAgent" 2>/dev/null || true
+          pkill -x FinderAgentSync 2>/dev/null || true
+          rm -rf "$DEST_APP"
+          if [[ -e "$BAK" ]]; then
+            mv "$BAK" "$DEST_APP"
+            /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$DEST_APP" || true
+            /usr/bin/pluginkit -a "$DEST_APP/Contents/PlugIns/FinderAgentSync.appex" || true
+            /usr/bin/pluginkit -e use -i com.finderagent.app.FinderSync || true
+            /usr/bin/open "$DEST_APP"
+          fi
+          exit 1
+        fi
         """
         try script.write(to: scriptURL, atomically: true, encoding: .utf8)
         try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: scriptURL.path)
@@ -317,10 +424,11 @@ public enum UpdateService {
         let pid = "\(ProcessInfo.processInfo.processIdentifier)"
         let launcher = Process()
         launcher.executableURL = URL(fileURLWithPath: "/bin/zsh")
-        launcher.arguments = [scriptURL.path, pid, stagedApp.path, destAppURL.path, stageDir.path]
+        launcher.arguments = [scriptURL.path, pid, stagedApp.path, destAppURL.path, stageDir.path, logFile.path]
         launcher.standardOutput = FileHandle.nullDevice
         launcher.standardError = FileHandle.nullDevice
         try launcher.run()
+        handedOffToUpdater = true
 
         await MainActor.run {
             NSApp.terminate(nil)

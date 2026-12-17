@@ -8,6 +8,8 @@ OUT_APP="$BUILD_DIR/FinderAgent.app"
 OUT_APPEX="$OUT_APP/Contents/PlugIns/FinderAgentSync.appex"
 INSTALL_PATH="/Applications/FinderAgent.app"
 SKIP_INSTALL="${SKIP_INSTALL:-0}"
+APP_VERSION="${APP_VERSION:-$(tr -d '[:space:]' < "$ROOT_DIR/VERSION")}"
+APP_BUILD="${APP_BUILD:-3}"
 
 rm -rf "$BUILD_DIR"
 mkdir -p "$STAGE_DIR" "$BUILD_DIR/modules"
@@ -76,6 +78,18 @@ iconutil -c icns "$BUILD_DIR/AppIcon.iconset" -o "$OUT_APP/Contents/Resources/Ap
 
 cp "$STAGE_DIR/App/Info.plist" "$OUT_APP/Contents/Info.plist"
 cp "$STAGE_DIR/FinderSyncExt/Info.plist" "$OUT_APPEX/Contents/Info.plist"
+
+/usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $APP_VERSION" "$OUT_APP/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Set :CFBundleVersion $APP_BUILD" "$OUT_APP/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $APP_VERSION" "$OUT_APPEX/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Set :CFBundleVersion $APP_BUILD" "$OUT_APPEX/Contents/Info.plist"
+
+ACTUAL_APP_VER=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$OUT_APP/Contents/Info.plist")
+ACTUAL_EXT_VER=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$OUT_APPEX/Contents/Info.plist")
+if [[ "$ACTUAL_APP_VER" != "$APP_VERSION" || "$ACTUAL_EXT_VER" != "$APP_VERSION" ]]; then
+  echo "Version mismatch: app=$ACTUAL_APP_VER ext=$ACTUAL_EXT_VER expected=$APP_VERSION" >&2
+  exit 1
+fi
 
 echo "==> Signing frameworks, appex, and app..."
 codesign --force --sign - "$OUT_APP/Contents/Frameworks/libSharedCore.dylib"

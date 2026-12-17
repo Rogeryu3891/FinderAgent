@@ -1,11 +1,48 @@
 import Foundation
 
+public enum ConfigLoadStatus: Equatable, Sendable {
+    case firstRun
+    case loaded
+    case recoveredFromBackup(corruptedPath: String, error: String)
+    case corruptedUsingDefault(corruptedPath: String, error: String)
+}
+
+public struct ConfigLoadResult: Equatable, Sendable {
+    public let config: AppConfig
+    public let status: ConfigLoadStatus
+
+    public init(config: AppConfig, status: ConfigLoadStatus) {
+        self.config = config
+        self.status = status
+    }
+}
+
+public struct ConfigSaveResult: Equatable, Sendable {
+    public let savedPrimary: Bool
+    public let syncedMirror: Bool
+    public let mirrorError: String?
+    public let scannedTemplates: [String]
+
+    public init(
+        savedPrimary: Bool,
+        syncedMirror: Bool,
+        mirrorError: String?,
+        scannedTemplates: [String]
+    ) {
+        self.savedPrimary = savedPrimary
+        self.syncedMirror = syncedMirror
+        self.mirrorError = mirrorError
+        self.scannedTemplates = scannedTemplates
+    }
+}
+
 public final class ConfigStore {
     public static let configChangedNotification = Notification.Name("com.finderagent.configDidChange")
     public static let finderSyncContainerID = "com.finderagent.app.FinderSync"
 
     public let primaryDirectory: URL
     public let primaryConfigURL: URL
+    public let backupConfigURL: URL
     public let templatesDirectory: URL
     public let mirrorConfigURL: URL?
 
@@ -19,6 +56,7 @@ public final class ConfigStore {
                 .appendingPathComponent("FinderAgent", isDirectory: true)
         self.primaryDirectory = appSupport
         self.primaryConfigURL = appSupport.appendingPathComponent("config.json")
+        self.backupConfigURL = appSupport.appendingPathComponent("config.json.bak")
         self.templatesDirectory = appSupport.appendingPathComponent("Templates", isDirectory: true)
 
         if let explicitMirror = mirrorConfigURL {
@@ -52,18 +90,68 @@ public final class ConfigStore {
             .sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
     }
 
-    public func load() -> AppConfig {
-        guard let data = try? Data(contentsOf: primaryConfigURL),
-              let decoded = try? JSONDecoder().decode(AppConfig.self, from: data) else {
-            return AppConfig.default
+    public func loadWithStatus() -> ConfigLoadResult {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: primaryConfigURL.path) else {
+            return ConfigLoadResult(config: AppConfig.default, status: .firstRun)
         }
-        return decoded
+
+        let loadFailureReason: String
+        do {
+            let data = try Data(contentsOf: primaryConfigURL)
+            let decoded = try JSONDecoder().decode(AppConfig.self, from: data)
+            return ConfigLoadResult(config: decoded, status: .loaded)
+        } catch {
+            loadFailureReason = error.localizedDescription
+        }
+
+        // Preserve original corrupted config without overwriting primaryConfigURL
+        let preservedPath = preserveCorruptedConfig()
+        if let bakData = try? Data(contentsOf: backupConfigURL),
+           let bakConfig = try? JSONDecoder().decode(AppConfig.self, from: bakData) {
+            return ConfigLoadResult(
+                config: bakConfig,
+                status: .recoveredFromBackup(corruptedPath: preservedPath, error: loadFailureReason)
+            )
+        }
+
+        return ConfigLoadResult(
+            config: AppConfig.default,
+            status: .corruptedUsingDefault(corruptedPath: preservedPath, error: loadFailureReason)
+        )
     }
 
-    public func save(_ config: AppConfig, notifyExtension: Bool = true) throws {
+    public func load() -> AppConfig {
+        loadWithStatus().config
+    }
+
+    private func preserveCorruptedConfig() -> String {
+        let fm = FileManager.default
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyyMMdd-HHmmss"
+        let stamp = formatter.string(from: Date())
+        let snapshotURL = primaryDirectory.appendingPathComponent("config.corrupted-\(stamp).json")
+        if !fm.fileExists(atPath: snapshotURL.path) {
+            try? fm.copyItem(at: primaryConfigURL, to: snapshotURL)
+        }
+        return snapshotURL.path
+    }
+
+    @discardableResult
+    public func save(_ config: AppConfig, notifyExtension: Bool = true) throws -> ConfigSaveResult {
         ensureDirectories()
+        let fm = FileManager.default
+        let scanned = scanCustomTemplateNames()
         var mutable = config
-        mutable.customTemplateNames = scanCustomTemplateNames()
+        mutable.customTemplateNames = scanned
+
+        // Maintain a verified backup of the previous config before overwriting
+        if fm.fileExists(atPath: primaryConfigURL.path),
+           let existingData = try? Data(contentsOf: primaryConfigURL),
+           (try? JSONDecoder().decode(AppConfig.self, from: existingData)) != nil {
+            try? existingData.write(to: backupConfigURL, options: .atomic)
+        }
 
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
@@ -71,10 +159,17 @@ public final class ConfigStore {
 
         try data.write(to: primaryConfigURL, options: .atomic)
 
+        var syncedMirror = true
+        var mirrorError: String? = nil
         if let mirrorURL = mirrorConfigURL {
-            let mirrorDir = mirrorURL.deletingLastPathComponent()
-            try? FileManager.default.createDirectory(at: mirrorDir, withIntermediateDirectories: true)
-            try? data.write(to: mirrorURL, options: .atomic)
+            do {
+                let mirrorDir = mirrorURL.deletingLastPathComponent()
+                try fm.createDirectory(at: mirrorDir, withIntermediateDirectories: true)
+                try data.write(to: mirrorURL, options: .atomic)
+            } catch {
+                syncedMirror = false
+                mirrorError = error.localizedDescription
+            }
         }
 
         if notifyExtension {
@@ -85,5 +180,21 @@ public final class ConfigStore {
                 deliverImmediately: true
             )
         }
+
+        return ConfigSaveResult(
+            savedPrimary: true,
+            syncedMirror: syncedMirror,
+            mirrorError: mirrorError,
+            scannedTemplates: scanned
+        )
+    }
+
+    public func isMirrorInSync() -> Bool {
+        guard let mirrorURL = mirrorConfigURL else { return true }
+        guard let primaryData = try? Data(contentsOf: primaryConfigURL),
+              let mirrorData = try? Data(contentsOf: mirrorURL) else {
+            return false
+        }
+        return primaryData == mirrorData
     }
 }

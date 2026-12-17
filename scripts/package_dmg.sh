@@ -2,14 +2,14 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-VERSION="${1:-0.1}"
+VERSION="${1:-$(tr -d '[:space:]' < "$ROOT_DIR/VERSION")}"
 BUILD_DIR="${TMPDIR:-/tmp}/FinderAgentBuild"
 DMG_STAGE="$BUILD_DIR/dmg_stage"
 TMP_DMG="$BUILD_DIR/FinderAgent-${VERSION}-arm64.dmg"
 OUT_DIR="$ROOT_DIR/dist"
 DMG_PATH="$OUT_DIR/FinderAgent-${VERSION}-arm64.dmg"
 
-SKIP_INSTALL=1 "$ROOT_DIR/scripts/build_local.sh"
+APP_VERSION="$VERSION" SKIP_INSTALL=1 "$ROOT_DIR/scripts/build_local.sh"
 
 rm -rf "$DMG_STAGE" "$TMP_DMG"
 mkdir -p "$DMG_STAGE" "$OUT_DIR"

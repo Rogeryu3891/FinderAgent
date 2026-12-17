@@ -149,4 +149,115 @@ struct SharedCoreTests {
         #expect(decoded.autoCheckUpdates == true)
         #expect(decoded.githubRepo == "Rogeryu3891/FinderAgent")
     }
+
+    @Test("ConfigStore preserves corrupted config, recovers from backup, and reports mirror errors")
+    func configStoreBackupRecoveryAndMirrorError() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("FinderAgentResilience-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let primaryDir = root.appendingPathComponent("primary", isDirectory: true)
+        let mirrorBlocker = root.appendingPathComponent("not-a-directory")
+        try "blocker".write(to: mirrorBlocker, atomically: true, encoding: .utf8)
+        let unreachableMirror = mirrorBlocker.appendingPathComponent("sub/config.json")
+
+        let store = ConfigStore(primaryDirectory: primaryDir, mirrorConfigURL: unreachableMirror)
+        var cfg = AppConfig.default
+        cfg.defaultTerminal = .rex
+        let save1 = try store.save(cfg, notifyExtension: false)
+        #expect(save1.savedPrimary == true)
+        #expect(save1.syncedMirror == false)
+        #expect(save1.mirrorError != nil)
+
+        // Second save creates config.json.bak from the valid config
+        cfg.language = .en
+        _ = try store.save(cfg, notifyExtension: false)
+        #expect(FileManager.default.fileExists(atPath: store.backupConfigURL.path))
+
+        // Corrupt primary config.json
+        try "{corrupted json".write(to: store.primaryConfigURL, atomically: true, encoding: .utf8)
+        let loaded = store.loadWithStatus()
+        if case .recoveredFromBackup(let corruptedPath, _) = loaded.status {
+            #expect(FileManager.default.fileExists(atPath: corruptedPath))
+        } else {
+            Issue.record("Expected recoveredFromBackup, got \(loaded.status)")
+        }
+        #expect(loaded.config.defaultTerminal == .rex)
+        // Primary corrupted file should NOT have been overwritten on load
+        let rawPrimary = try String(contentsOf: store.primaryConfigURL, encoding: .utf8)
+        #expect(rawPrimary == "{corrupted json")
+    }
+
+    @Test("AppConfig lossy decoding keeps valid agents when one entry is corrupted")
+    func configLossyAgentDecoding() throws {
+        let json = """
+        {
+          "version": 1,
+          "menuStyle": "future_unknown_style",
+          "agents": [
+            {"id": "a1", "name": "Valid Agent", "mode": "copyReference"},
+            {"id": "bad", "name": "Broken Agent", "mode": "unknown_future_mode"}
+          ]
+        }
+        """.data(using: .utf8)!
+        let decoded = try JSONDecoder().decode(AppConfig.self, from: json)
+        #expect(decoded.menuStyle == .flat)
+        #expect(decoded.agents.count == 1)
+        #expect(decoded.agents.first?.id == "a1")
+    }
+
+    @Test("PathFormatter readLimitedData enforces limit across symlinks and markdownContext bounds fences & totals")
+    func symlinkSafeBoundedReadsAndMarkdown() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("FinderAgentSymlink-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let largeFile = root.appendingPathComponent("large.txt")
+        try String(repeating: "A", count: 1024).write(to: largeFile, atomically: true, encoding: .utf8)
+        let symlink = root.appendingPathComponent("link.txt")
+        try FileManager.default.createSymbolicLink(at: symlink, withDestinationURL: largeFile)
+
+        let res = PathFormatter.readLimitedData(atPath: symlink.path, maxBytes: 256)
+        #expect(res == .exceededLimit(limit: 256))
+
+        let mdFromLink = PathFormatter.markdownContext(forPaths: [symlink.path], maxBytesPerFile: 256)
+        #expect(mdFromLink.contains("exceeds limit"))
+        #expect(!mdFromLink.contains(String(repeating: "A", count: 500)))
+
+        let fencedFile = root.appendingPathComponent("doc.md")
+        try "Hello\n```\ncode\n```".write(to: fencedFile, atomically: true, encoding: .utf8)
+        let mdFence = PathFormatter.markdownContext(forPaths: [fencedFile.path])
+        #expect(mdFence.contains("````markdown"))
+
+        let many = (0..<5).map { _ in fencedFile.path }
+        let limitedCount = PathFormatter.markdownContext(forPaths: many, maxFileCount: 2)
+        #expect(limitedCount.contains("max file limit (2)"))
+    }
+
+    @Test("AgentDispatcher computeSHA256Hex throws on missing file and UpdateService requires SHA-256")
+    func strictHashingAndMandatoryUpdateSHA() async throws {
+        #expect(throws: (any Error).self) {
+            _ = try AgentDispatcher.computeSHA256Hex(ofFileAt: "/tmp/definitely-missing-\(UUID().uuidString)")
+        }
+
+        let releaseWithoutSHA = ReleaseInfo(
+            tagName: "v0.21",
+            version: "0.21",
+            title: "v0.21",
+            notes: "",
+            htmlURL: URL(string: "https://github.com/Rogeryu3891/FinderAgent/releases/tag/v0.21")!,
+            dmgURL: URL(string: "https://github.com/Rogeryu3891/FinderAgent/releases/download/v0.21/FinderAgent-0.21-arm64.dmg")!,
+            dmgFileName: "FinderAgent-0.21-arm64.dmg",
+            sha256URL: nil,
+            publishedAt: nil
+        )
+        do {
+            try await UpdateService.downloadAndApplyUpdate(release: releaseWithoutSHA) { _ in }
+            Issue.record("Expected missingSHA256Asset error")
+        } catch let err as UpdateError {
+            #expect(err == .missingSHA256Asset)
+        }
+    }
 }

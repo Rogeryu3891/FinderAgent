@@ -23,6 +23,8 @@ final class AppState: ObservableObject {
     @Published var statusMessage: String = ""
     @Published var editingDraft: AgentDraft?
     @Published var updateStatus: UpdateStatus = .idle
+    @Published var isMirrorSynced: Bool = true
+    @Published var mirrorSyncError: String?
 
     let currentAppVersion: String
     let configStore = ConfigStore()
@@ -30,18 +32,46 @@ final class AppState: ObservableObject {
 
     private var lastNotifiedTag: String?
     private var updateTimer: Timer?
+    private var updateCheckTask: Task<Void, Never>?
 
     init() {
-        self.currentAppVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.1"
+        self.currentAppVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.21"
         self.dispatcher = AgentDispatcher(configStore: configStore)
         self.configStore.ensureDirectories()
-        var initial = configStore.load()
-        if !FileManager.default.fileExists(atPath: configStore.primaryConfigURL.path) {
+
+        let loadResult = configStore.loadWithStatus()
+        var initial = loadResult.config
+        switch loadResult.status {
+        case .firstRun:
             initial.defaultTerminal = ExecutableResolver.detectBestTerminal()
             initial.defaultEditor = ExecutableResolver.detectBestEditor()
+            self.config = initial
+            persistConfig()
+        case .loaded:
+            self.config = initial
+            if !configStore.isMirrorInSync() {
+                persistConfig()
+            } else {
+                self.isMirrorSynced = true
+            }
+        case .recoveredFromBackup(let corruptedPath, _):
+            self.config = initial
+            self.isMirrorSynced = configStore.isMirrorInSync()
+            self.statusMessage = L10n.t(
+                initial.language,
+                zh: "主配置文件损坏，已从备份恢复（原文件保留于 \(URL(fileURLWithPath: corruptedPath).lastPathComponent)）",
+                en: "Primary config was corrupted and recovered from backup (saved as \(URL(fileURLWithPath: corruptedPath).lastPathComponent))"
+            )
+        case .corruptedUsingDefault(let corruptedPath, _):
+            self.config = initial
+            self.isMirrorSynced = configStore.isMirrorInSync()
+            self.statusMessage = L10n.t(
+                initial.language,
+                zh: "配置文件损坏且无可用备份，暂时使用默认配置（原文件保留于 \(URL(fileURLWithPath: corruptedPath).lastPathComponent)）",
+                en: "Config corrupted; using defaults without overwriting (\(URL(fileURLWithPath: corruptedPath).lastPathComponent))"
+            )
         }
-        self.config = initial
-        persistConfig()
+
         refreshDiagnostics()
         setupAutoUpdateChecks()
     }
@@ -63,45 +93,53 @@ final class AppState: ObservableObject {
     }
 
     func checkForUpdates(userInitiated: Bool) {
-        switch updateStatus {
-        case .checking, .updating:
+        if case .updating = updateStatus {
             return
-        default:
-            break
         }
+        if updateCheckTask != nil {
+            if !userInitiated {
+                return
+            }
+            updateCheckTask?.cancel()
+            updateCheckTask = nil
+        }
+
         if userInitiated {
             updateStatus = .checking
         }
         let repo = config.githubRepo
         let current = currentAppVersion
         let lang = config.language
+        let stateRef = self
 
-        Task {
+        updateCheckTask = Task {
+            defer { stateRef.updateCheckTask = nil }
             do {
                 let result = try await UpdateService.checkLatestRelease(repo: repo, currentVersion: current)
-                await MainActor.run {
-                    if result.isUpdateAvailable {
-                        self.updateStatus = .available(result.release)
-                        if self.lastNotifiedTag != result.release.tagName {
-                            self.lastNotifiedTag = result.release.tagName
-                            self.sendSystemNotification(
-                                title: L10n.t(lang, zh: "发现 FinderAgent 新版本 \(result.release.tagName)", en: "FinderAgent \(result.release.tagName) Available"),
-                                body: L10n.t(lang, zh: "当前 v\(current)，可在设置中一键下载更新", en: "Current v\(current). Open Settings to install update.")
-                            )
-                        }
-                    } else if userInitiated {
-                        self.updateStatus = .upToDate(version: result.release.tagName)
-                    } else {
-                        self.updateStatus = .idle
+                if Task.isCancelled { return }
+                if case .updating = stateRef.updateStatus { return }
+
+                if result.isUpdateAvailable {
+                    stateRef.updateStatus = .available(result.release)
+                    if stateRef.lastNotifiedTag != result.release.tagName {
+                        stateRef.lastNotifiedTag = result.release.tagName
+                        stateRef.sendSystemNotification(
+                            title: L10n.t(lang, zh: "发现 FinderAgent 新版本 \(result.release.tagName)", en: "FinderAgent \(result.release.tagName) Available"),
+                            body: L10n.t(lang, zh: "当前 v\(current)，可在设置中一键下载更新", en: "Current v\(current). Open Settings to install update.")
+                        )
                     }
+                } else if userInitiated {
+                    stateRef.updateStatus = .upToDate(version: result.release.tagName)
+                } else if case .checking = stateRef.updateStatus {
+                    stateRef.updateStatus = .idle
                 }
             } catch {
-                await MainActor.run {
-                    if userInitiated {
-                        self.updateStatus = .failed(error.localizedDescription)
-                    } else {
-                        self.updateStatus = .idle
-                    }
+                if Task.isCancelled { return }
+                if case .updating = stateRef.updateStatus { return }
+                if userInitiated {
+                    stateRef.updateStatus = .failed(error.localizedDescription)
+                } else if case .checking = stateRef.updateStatus {
+                    stateRef.updateStatus = .idle
                 }
             }
         }
@@ -169,14 +207,28 @@ final class AppState: ObservableObject {
 
     func persistConfig() {
         do {
-            try configStore.save(config, notifyExtension: true)
-            config.customTemplateNames = configStore.scanCustomTemplateNames()
-            statusMessage = L10n.t(
-                config.language,
-                zh: "配置已实时同步至 Finder 扩展",
-                en: "Settings synced live to Finder extension"
-            )
+            let saveResult = try configStore.save(config, notifyExtension: true)
+            config.customTemplateNames = saveResult.scannedTemplates
+            isMirrorSynced = saveResult.syncedMirror
+            mirrorSyncError = saveResult.mirrorError
+
+            if saveResult.syncedMirror {
+                statusMessage = L10n.t(
+                    config.language,
+                    zh: "配置已实时同步至 Finder 扩展",
+                    en: "Settings synced live to Finder extension"
+                )
+            } else {
+                let reason = saveResult.mirrorError ?? "Unknown"
+                statusMessage = L10n.t(
+                    config.language,
+                    zh: "主配置已保存，但扩展镜像同步失败：\(reason)",
+                    en: "Saved primary config, but extension mirror sync failed: \(reason)"
+                )
+            }
         } catch {
+            isMirrorSynced = false
+            mirrorSyncError = error.localizedDescription
             statusMessage = L10n.t(
                 config.language,
                 zh: "保存失败: \(error.localizedDescription)",
@@ -189,6 +241,7 @@ final class AppState: ObservableObject {
         ExecutableResolver.invalidateCache()
         isExtensionEnabled = FIFinderSyncController.isExtensionEnabled
         isAccessibilityGranted = AgentDispatcher.isAccessibilityTrusted()
+        isMirrorSynced = configStore.isMirrorInSync()
         config.customTemplateNames = configStore.scanCustomTemplateNames()
 
         // Non-blocking mount table lookup (MNT_NOWAIT avoids hanging on sleeping SMB servers)
