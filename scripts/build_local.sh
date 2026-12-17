@@ -9,7 +9,7 @@ OUT_APPEX="$OUT_APP/Contents/PlugIns/FinderAgentSync.appex"
 INSTALL_PATH="/Applications/FinderAgent.app"
 SKIP_INSTALL="${SKIP_INSTALL:-0}"
 APP_VERSION="${APP_VERSION:-$(tr -d '[:space:]' < "$ROOT_DIR/VERSION")}"
-APP_BUILD="${APP_BUILD:-3}"
+APP_BUILD="${APP_BUILD:-4}"
 
 rm -rf "$BUILD_DIR"
 mkdir -p "$STAGE_DIR" "$BUILD_DIR/modules"

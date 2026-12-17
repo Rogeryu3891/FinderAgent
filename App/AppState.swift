@@ -25,17 +25,22 @@ final class AppState: ObservableObject {
     @Published var updateStatus: UpdateStatus = .idle
     @Published var isMirrorSynced: Bool = true
     @Published var mirrorSyncError: String?
+    @Published var extensionDiagnostics: ExtensionDiagnosticsSnapshot?
 
     let currentAppVersion: String
     let configStore = ConfigStore()
     let dispatcher: AgentDispatcher
 
+    private let configLoadedCleanly: Bool
     private var lastNotifiedTag: String?
-    private var updateTimer: Timer?
+    private nonisolated(unsafe) var updateTimer: Timer?
     private var updateCheckTask: Task<Void, Never>?
+    private var persistDebounceWork: DispatchWorkItem?
+    private nonisolated(unsafe) var templateWatcher: DispatchSourceFileSystemObject?
+    private var templateRescanWork: DispatchWorkItem?
 
     init() {
-        self.currentAppVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.21"
+        self.currentAppVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.22"
         self.dispatcher = AgentDispatcher(configStore: configStore)
         self.configStore.ensureDirectories()
 
@@ -43,11 +48,13 @@ final class AppState: ObservableObject {
         var initial = loadResult.config
         switch loadResult.status {
         case .firstRun:
+            self.configLoadedCleanly = true
             initial.defaultTerminal = ExecutableResolver.detectBestTerminal()
             initial.defaultEditor = ExecutableResolver.detectBestEditor()
             self.config = initial
             persistConfig()
         case .loaded:
+            self.configLoadedCleanly = true
             self.config = initial
             if !configStore.isMirrorInSync() {
                 persistConfig()
@@ -55,6 +62,7 @@ final class AppState: ObservableObject {
                 self.isMirrorSynced = true
             }
         case .recoveredFromBackup(let corruptedPath, _):
+            self.configLoadedCleanly = false
             self.config = initial
             self.isMirrorSynced = configStore.isMirrorInSync()
             self.statusMessage = L10n.t(
@@ -63,6 +71,7 @@ final class AppState: ObservableObject {
                 en: "Primary config was corrupted and recovered from backup (saved as \(URL(fileURLWithPath: corruptedPath).lastPathComponent))"
             )
         case .corruptedUsingDefault(let corruptedPath, _):
+            self.configLoadedCleanly = false
             self.config = initial
             self.isMirrorSynced = configStore.isMirrorInSync()
             self.statusMessage = L10n.t(
@@ -73,7 +82,13 @@ final class AppState: ObservableObject {
         }
 
         refreshDiagnostics()
+        startTemplatesWatcher()
         setupAutoUpdateChecks()
+    }
+
+    deinit {
+        templateWatcher?.cancel()
+        updateTimer?.invalidate()
     }
 
     private func setupAutoUpdateChecks() {
@@ -205,7 +220,19 @@ final class AppState: ObservableObject {
         persistConfig()
     }
 
+    func schedulePersistConfig() {
+        persistDebounceWork?.cancel()
+        let stateRef = self
+        let work = DispatchWorkItem {
+            stateRef.persistConfig()
+        }
+        persistDebounceWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2, execute: work)
+    }
+
     func persistConfig() {
+        persistDebounceWork?.cancel()
+        persistDebounceWork = nil
         do {
             let saveResult = try configStore.save(config, notifyExtension: true)
             config.customTemplateNames = saveResult.scannedTemplates
@@ -243,6 +270,14 @@ final class AppState: ObservableObject {
         isAccessibilityGranted = AgentDispatcher.isAccessibilityTrusted()
         isMirrorSynced = configStore.isMirrorInSync()
         config.customTemplateNames = configStore.scanCustomTemplateNames()
+        syncDetectedToolsIntoConfig(saveIfChanged: configLoadedCleanly)
+
+        let diagURL = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Containers/\(ConfigStore.finderSyncContainerID)/Data/Library/Application Support/FinderAgent/diagnostics.json")
+        if let diagData = try? Data(contentsOf: diagURL),
+           let snapshot = try? JSONDecoder().decode(ExtensionDiagnosticsSnapshot.self, from: diagData) {
+            extensionDiagnostics = snapshot
+        }
 
         // Non-blocking mount table lookup (MNT_NOWAIT avoids hanging on sleeping SMB servers)
         DispatchQueue.global(qos: .utility).async { [weak self] in
@@ -250,6 +285,74 @@ final class AppState: ObservableObject {
             DispatchQueue.main.async {
                 self?.monitoredVolumes = vols
             }
+        }
+    }
+
+    private func syncDetectedToolsIntoConfig(saveIfChanged: Bool) {
+        let detectedTerminals = TerminalKind.allCases.filter(ExecutableResolver.isTerminalInstalled)
+        let detectedEditors = EditorKind.allCases.filter(ExecutableResolver.isEditorInstalled)
+        let detectedAgents = config.agents.filter(ExecutableResolver.isAgentAvailable).map(\.id)
+
+        var changed = false
+        if !detectedTerminals.isEmpty && config.installedTerminals != detectedTerminals {
+            config.installedTerminals = detectedTerminals
+            changed = true
+        }
+        if !detectedEditors.isEmpty && config.installedEditors != detectedEditors {
+            config.installedEditors = detectedEditors
+            changed = true
+        }
+        if config.availableAgentIDs != detectedAgents {
+            config.availableAgentIDs = detectedAgents
+            changed = true
+        }
+        if changed && saveIfChanged {
+            schedulePersistConfig()
+        }
+    }
+
+    private func startTemplatesWatcher() {
+        configStore.ensureDirectories()
+        let fd = Darwin.open(configStore.templatesDirectory.path, O_EVTONLY)
+        guard fd >= 0 else { return }
+
+        let source = DispatchSource.makeFileSystemObjectSource(
+            fileDescriptor: fd,
+            eventMask: .write,
+            queue: DispatchQueue.global(qos: .utility)
+        )
+        let stateRef = self
+        source.setEventHandler {
+            DispatchQueue.main.async {
+                stateRef.templateRescanWork?.cancel()
+                let work = DispatchWorkItem {
+                    let latest = stateRef.configStore.scanCustomTemplateNames()
+                    if latest != stateRef.config.customTemplateNames {
+                        stateRef.config.customTemplateNames = latest
+                        if stateRef.configLoadedCleanly {
+                            stateRef.persistConfig()
+                        }
+                    }
+                }
+                stateRef.templateRescanWork = work
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.4, execute: work)
+            }
+        }
+        source.setCancelHandler {
+            Darwin.close(fd)
+        }
+        templateWatcher = source
+        source.resume()
+    }
+
+    func openUpdateLog() {
+        let logURL = UpdateService.updateLogURL()
+        if FileManager.default.fileExists(atPath: logURL.path) {
+            NSWorkspace.shared.open(logURL)
+        } else {
+            let dir = logURL.deletingLastPathComponent()
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            NSWorkspace.shared.open(dir)
         }
     }
 

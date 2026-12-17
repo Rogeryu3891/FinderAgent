@@ -13,9 +13,8 @@ public final class AgentDispatcher {
     public func dispatch(_ request: ActionRequest) {
         let config = configStore.load()
         let paths = request.effectivePaths.map(PathFormatter.cleanPath)
-        let targetDirURL = resolveWorkingDirectory(for: request)
-
         let lang = config.language
+
         switch request.kind {
         case .copyPath:
             copyToClipboard(paths.joined(separator: "\n"))
@@ -42,8 +41,7 @@ public final class AgentDispatcher {
 
         case .copyFileContent:
             guard let first = paths.first else { return }
-            // Symlink-safe bounded read off the main thread; clipboard + notification hop back.
-            runInBackground {
+            runInBackground(queue: Self.heavyQueue) {
                 switch PathFormatter.readLimitedData(atPath: first, maxBytes: Self.maxCopyContentBytes) {
                 case .ok(let data):
                     guard let text = String(data: data, encoding: .utf8) else {
@@ -61,7 +59,7 @@ public final class AgentDispatcher {
             }
 
         case .copyMarkdownContext:
-            runInBackground {
+            runInBackground(queue: Self.heavyQueue) {
                 let md = PathFormatter.markdownContext(forPaths: paths)
                 return {
                     self.copyToClipboard(md)
@@ -72,62 +70,104 @@ public final class AgentDispatcher {
         case .newBuiltInFile:
             guard let id = request.argument,
                   let template = BuiltInTemplate(rawValue: id) else { return }
-            do {
-                let created = try TemplateEngine.createBuiltInFile(template: template, in: targetDirURL)
-                NSWorkspace.shared.activateFileViewerSelecting([created])
-                notify(config, title: L10n.t(lang, zh: "已新建文件", en: "Created File"), body: created.lastPathComponent)
-            } catch {
-                notify(config, title: L10n.t(lang, zh: "新建文件失败", en: "Failed to Create File"), body: error.localizedDescription)
+            runInBackground(queue: Self.fileOpsQueue) {
+                let dirURL = self.resolveWorkingDirectory(for: request)
+                do {
+                    let created = try TemplateEngine.createBuiltInFile(template: template, in: dirURL)
+                    return {
+                        NSWorkspace.shared.activateFileViewerSelecting([created])
+                        self.notify(config, title: L10n.t(lang, zh: "已新建文件", en: "Created File"), body: created.lastPathComponent)
+                    }
+                } catch {
+                    return {
+                        self.notify(config, title: L10n.t(lang, zh: "新建文件失败", en: "Failed to Create File"), body: error.localizedDescription)
+                    }
+                }
             }
 
         case .newCustomTemplate:
             guard let name = request.argument else { return }
-            do {
-                let created = try TemplateEngine.createFromCustomTemplate(
-                    templateName: name,
-                    templatesDirectory: configStore.templatesDirectory,
-                    in: targetDirURL
-                )
-                NSWorkspace.shared.activateFileViewerSelecting([created])
-                notify(config, title: L10n.t(lang, zh: "已从模板新建", en: "Created from Template"), body: created.lastPathComponent)
-            } catch {
-                notify(config, title: L10n.t(lang, zh: "新建模板文件失败", en: "Template Creation Failed"), body: error.localizedDescription)
+            let templatesDir = configStore.templatesDirectory
+            runInBackground(queue: Self.fileOpsQueue) {
+                let dirURL = self.resolveWorkingDirectory(for: request)
+                do {
+                    let created = try TemplateEngine.createFromCustomTemplate(
+                        templateName: name,
+                        templatesDirectory: templatesDir,
+                        in: dirURL
+                    )
+                    return {
+                        NSWorkspace.shared.activateFileViewerSelecting([created])
+                        self.notify(config, title: L10n.t(lang, zh: "已从模板新建", en: "Created from Template"), body: created.lastPathComponent)
+                    }
+                } catch {
+                    return {
+                        self.notify(config, title: L10n.t(lang, zh: "新建模板文件失败", en: "Template Creation Failed"), body: error.localizedDescription)
+                    }
+                }
             }
 
         case .newFromClipboard:
-            do {
-                let created = try TemplateEngine.createFromClipboard(in: targetDirURL)
-                NSWorkspace.shared.activateFileViewerSelecting([created])
-                notify(config, title: L10n.t(lang, zh: "已从剪贴板新建", en: "Created from Clipboard"), body: created.lastPathComponent)
-            } catch {
-                notify(config, title: L10n.t(lang, zh: "剪贴板新建失败", en: "Clipboard Creation Failed"), body: error.localizedDescription)
+            guard let payload = TemplateEngine.readClipboardPayload() else {
+                notify(config, title: L10n.t(lang, zh: "剪贴板新建失败", en: "Clipboard Creation Failed"), body: TemplateError.emptyClipboard.localizedDescription)
+                return
+            }
+            runInBackground(queue: Self.fileOpsQueue) {
+                let dirURL = self.resolveWorkingDirectory(for: request)
+                do {
+                    let created = try TemplateEngine.writeClipboardPayload(payload, in: dirURL)
+                    return {
+                        NSWorkspace.shared.activateFileViewerSelecting([created])
+                        self.notify(config, title: L10n.t(lang, zh: "已从剪贴板新建", en: "Created from Clipboard"), body: created.lastPathComponent)
+                    }
+                } catch {
+                    return {
+                        self.notify(config, title: L10n.t(lang, zh: "剪贴板新建失败", en: "Clipboard Creation Failed"), body: error.localizedDescription)
+                    }
+                }
             }
 
         case .sendToAgent:
             guard let agentID = request.argument,
                   let agent = config.agents.first(where: { $0.id == agentID }) else { return }
-            executeAgent(agent, request: request, workingDir: targetDirURL.path, paths: paths, config: config)
+            if agent.mode == .copyReference || agent.mode == .copyMarkdownContext || agent.mode == .openDesktopApp {
+                let fallbackDir = PathFormatter.cleanPath(request.targetDirectory)
+                executeAgent(agent, request: request, workingDir: fallbackDir, paths: paths, config: config)
+            } else {
+                runInBackground(queue: Self.fileOpsQueue) {
+                    let dirURL = self.resolveWorkingDirectory(for: request)
+                    return {
+                        self.executeAgent(agent, request: request, workingDir: dirURL.path, paths: paths, config: config)
+                    }
+                }
+            }
 
         case .openTerminal:
             let explicit = request.argument.flatMap(TerminalKind.init(rawValue:))
             let kind = explicit ?? config.defaultTerminal
-            let opened = TerminalLauncher.open(
-                terminal: kind,
-                inDirectory: targetDirURL.path,
-                command: nil,
-                allowFallback: explicit == nil
-            )
-            if !opened {
-                notify(
-                    config,
-                    title: L10n.t(lang, zh: "未找到 \(kind.displayName)", en: "\(kind.displayName) Not Found"),
-                    body: L10n.t(lang, zh: "请确认已安装 \(kind.displayName) 或在设置中更换默认终端", en: "Please install \(kind.displayName) or change default terminal in Settings")
+            runInBackground(queue: Self.fileOpsQueue) {
+                let dirURL = self.resolveWorkingDirectory(for: request)
+                let outcome = TerminalLauncher.launch(
+                    terminal: kind,
+                    inDirectory: dirURL.path,
+                    command: nil,
+                    allowFallback: explicit == nil
                 )
+                return {
+                    if case .failed(let failedTerm, let reason) = outcome {
+                        self.notify(
+                            config,
+                            title: L10n.t(lang, zh: "打开 \(failedTerm.displayName) 失败", en: "Failed to Open \(failedTerm.displayName)"),
+                            body: reason
+                        )
+                    }
+                }
             }
 
         case .openEditor:
             let kind = request.argument.flatMap(EditorKind.init(rawValue:)) ?? config.defaultEditor
-            openInEditor(kind, paths: paths, fallbackDir: targetDirURL.path, config: config)
+            let fallback = PathFormatter.cleanPath(request.targetDirectory)
+            openInEditor(kind, paths: paths, fallbackDir: fallback, config: config)
 
         case .toggleHiddenFiles:
             toggleFinderHiddenFiles(config: config)
@@ -183,9 +223,19 @@ public final class AgentDispatcher {
                 copyToClipboard(referenceText)
             }
             let resolvedCmd = resolveCLICommand(agent.commandOrApp)
-            TerminalLauncher.open(terminal: config.defaultTerminal, inDirectory: workingDir, command: resolvedCmd)
-            let suffix = agent.alsoCopyReference ? L10n.t(lang, zh: "（@路径已放入剪贴板，按 ⌘V 即可引用）", en: " (@path copied, press ⌘V to paste)") : ""
-            notify(config, title: L10n.t(lang, zh: "正在启动 \(agentName)", en: "Launching \(agentName)"), body: "\(workingDir)\(suffix)")
+            let outcome = TerminalLauncher.launch(terminal: config.defaultTerminal, inDirectory: workingDir, command: resolvedCmd)
+            switch outcome {
+            case .executedCommand, .openedDirectoryOnly:
+                let suffix = agent.alsoCopyReference ? L10n.t(lang, zh: "（@路径已放入剪贴板，按 ⌘V 即可引用）", en: " (@path copied, press ⌘V to paste)") : ""
+                notify(config, title: L10n.t(lang, zh: "正在启动 \(agentName)", en: "Launching \(agentName)"), body: "\(workingDir)\(suffix)")
+            case .openedNeedsManualCommand(let term, let cmd):
+                let note = agent.alsoCopyReference
+                    ? L10n.t(lang, zh: "已打开 \(term.displayName)（剪贴板已保留 @路径）；请运行: \(cmd)", en: "Opened \(term.displayName) (@path kept on clipboard); run: \(cmd)")
+                    : L10n.t(lang, zh: "已打开 \(term.displayName)，请手动运行: \(cmd)", en: "Opened \(term.displayName); run manually: \(cmd)")
+                notify(config, title: L10n.t(lang, zh: "已打开 \(term.displayName)", en: "Opened \(term.displayName)"), body: note)
+            case .failed(let term, let reason):
+                notify(config, title: L10n.t(lang, zh: "启动 \(term.displayName) 失败", en: "Failed to Launch \(term.displayName)"), body: reason)
+            }
 
         case .openDesktopApp:
             guard let appURL = ExecutableResolver.resolveAppBundle([agent.commandOrApp]) else {
@@ -351,11 +401,25 @@ public final class AgentDispatcher {
     }
 
     static let maxCopyContentBytes = 5 * 1024 * 1024
-    private static let workQueue = DispatchQueue(label: "com.finderagent.dispatcher.work", qos: .userInitiated)
+    private static let heavyQueue: OperationQueue = {
+        let q = OperationQueue()
+        q.name = "com.finderagent.dispatcher.heavy"
+        q.qualityOfService = .userInitiated
+        q.maxConcurrentOperationCount = 3
+        return q
+    }()
 
-    /// Runs `work` on a background queue; the returned closure runs on main.
-    private func runInBackground(_ work: @escaping () -> (() -> Void)) {
-        Self.workQueue.async {
+    private static let fileOpsQueue: OperationQueue = {
+        let q = OperationQueue()
+        q.name = "com.finderagent.dispatcher.fileops"
+        q.qualityOfService = .userInitiated
+        q.maxConcurrentOperationCount = 2
+        return q
+    }()
+
+    /// Runs `work` on a bounded background OperationQueue; the returned closure runs on main.
+    private func runInBackground(queue: OperationQueue = AgentDispatcher.heavyQueue, _ work: @escaping () -> (() -> Void)) {
+        queue.addOperation {
             let onMain = work()
             DispatchQueue.main.async(execute: onMain)
         }

@@ -285,6 +285,18 @@ public struct AgentProfile: Codable, Equatable, Identifiable, Sendable {
     }
 }
 
+public struct ExtensionDiagnosticsSnapshot: Codable, Equatable, Sendable {
+    public let lastMenuBuildMs: Double
+    public let lastMenuTimestamp: String
+    public let monitoredRootsCount: Int
+
+    public init(lastMenuBuildMs: Double, lastMenuTimestamp: String, monitoredRootsCount: Int) {
+        self.lastMenuBuildMs = lastMenuBuildMs
+        self.lastMenuTimestamp = lastMenuTimestamp
+        self.monitoredRootsCount = monitoredRootsCount
+    }
+}
+
 public struct AppConfig: Codable, Equatable, Sendable {
     public var version: Int
     public var language: AppLanguage
@@ -301,6 +313,9 @@ public struct AppConfig: Codable, Equatable, Sendable {
     public var customTemplateNames: [String]
     public var autoCheckUpdates: Bool
     public var githubRepo: String
+    public var installedTerminals: [TerminalKind]
+    public var installedEditors: [EditorKind]
+    public var availableAgentIDs: [String]
 
     public init(
         version: Int = 1,
@@ -317,7 +332,10 @@ public struct AppConfig: Codable, Equatable, Sendable {
         agents: [AgentProfile] = AppConfig.defaultAgents,
         customTemplateNames: [String] = [],
         autoCheckUpdates: Bool = true,
-        githubRepo: String = "Rogeryu3891/FinderAgent"
+        githubRepo: String = "Rogeryu3891/FinderAgent",
+        installedTerminals: [TerminalKind] = [.iTerm2, .rex, .appleTerminal],
+        installedEditors: [EditorKind] = [.vscode, .antigravityIDE, .cursor, .zed],
+        availableAgentIDs: [String] = []
     ) {
         self.version = version
         self.language = language
@@ -334,6 +352,9 @@ public struct AppConfig: Codable, Equatable, Sendable {
         self.customTemplateNames = customTemplateNames
         self.autoCheckUpdates = autoCheckUpdates
         self.githubRepo = githubRepo
+        self.installedTerminals = installedTerminals
+        self.installedEditors = installedEditors
+        self.availableAgentIDs = availableAgentIDs
     }
 
     public init(from decoder: Decoder) throws {
@@ -353,6 +374,9 @@ public struct AppConfig: Codable, Equatable, Sendable {
         customTemplateNames = (try? c.decodeIfPresent([String].self, forKey: .customTemplateNames)) ?? []
         autoCheckUpdates = (try? c.decodeIfPresent(Bool.self, forKey: .autoCheckUpdates)) ?? true
         githubRepo = (try? c.decodeIfPresent(String.self, forKey: .githubRepo)) ?? "Rogeryu3891/FinderAgent"
+        installedTerminals = c.decodeLossyArray(TerminalKind.self, forKey: .installedTerminals) ?? [.iTerm2, .rex, .appleTerminal]
+        installedEditors = c.decodeLossyArray(EditorKind.self, forKey: .installedEditors) ?? [.vscode, .antigravityIDE, .cursor, .zed]
+        availableAgentIDs = (try? c.decodeIfPresent([String].self, forKey: .availableAgentIDs)) ?? []
     }
 
     public static let defaultAgents: [AgentProfile] = [

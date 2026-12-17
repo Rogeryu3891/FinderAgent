@@ -38,6 +38,8 @@ final class ExtensionState: @unchecked Sendable {
     private var observersInstalled = false
     private let volumeQueue = DispatchQueue(label: "com.finderagent.FinderSync.volumes", qos: .utility)
     private var pendingVolumeRefresh: DispatchWorkItem?
+    private var lastDiagnosticsWrite: Date = .distantPast
+    private var monitoredRootsCount: Int = 1
 
     private init() {}
 
@@ -53,6 +55,7 @@ final class ExtensionState: @unchecked Sendable {
             cachedConfig = configStore.load()
             cachedConfigMTime = mtime
             hasLoadedConfig = true
+            pruneTagsLocked(for: cachedConfig)
         }
         return cachedConfig
     }
@@ -83,6 +86,58 @@ final class ExtensionState: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return payloadsByTag[tag]
+    }
+
+    private func pruneTagsLocked(for config: AppConfig) {
+        guard payloadsByTag.count > 300 else { return }
+        var validKeys: Set<String> = [
+            "\(ActionKind.copyPath.rawValue)|",
+            "\(ActionKind.copyShellPath.rawValue)|",
+            "\(ActionKind.copyFileURL.rawValue)|",
+            "\(ActionKind.copyFileName.rawValue)|",
+            "\(ActionKind.copyFileContent.rawValue)|",
+            "\(ActionKind.copySHA256.rawValue)|",
+            "\(ActionKind.toggleHiddenFiles.rawValue)|",
+            "\(ActionKind.openSettings.rawValue)|",
+            "\(ActionKind.newFromClipboard.rawValue)|"
+        ]
+        for agent in config.agents { validKeys.insert("\(ActionKind.sendToAgent.rawValue)|\(agent.id)") }
+        for tpl in config.enabledBuiltInTemplates { validKeys.insert("\(ActionKind.newBuiltInFile.rawValue)|\(tpl.rawValue)") }
+        for custom in config.customTemplateNames { validKeys.insert("\(ActionKind.newCustomTemplate.rawValue)|\(custom)") }
+        for term in TerminalKind.allCases { validKeys.insert("\(ActionKind.openTerminal.rawValue)|\(term.rawValue)") }
+        for editor in EditorKind.allCases { validKeys.insert("\(ActionKind.openEditor.rawValue)|\(editor.rawValue)") }
+
+        for (key, tag) in tagsByKey where !validKeys.contains(key) {
+            tagsByKey.removeValue(forKey: key)
+            payloadsByTag.removeValue(forKey: tag)
+        }
+    }
+
+    func recordMenuBuilt(elapsedMs: Double) {
+        let now = Date()
+        lock.lock()
+        guard now.timeIntervalSince(lastDiagnosticsWrite) >= 5 else {
+            lock.unlock()
+            return
+        }
+        lastDiagnosticsWrite = now
+        let rootsCount = monitoredRootsCount
+        let dir = configStore.primaryDirectory
+        lock.unlock()
+
+        volumeQueue.async {
+            let formatter = ISO8601DateFormatter()
+            let snapshot = ExtensionDiagnosticsSnapshot(
+                lastMenuBuildMs: (elapsedMs * 100).rounded() / 100,
+                lastMenuTimestamp: formatter.string(from: now),
+                monitoredRootsCount: rootsCount
+            )
+            let url = dir.appendingPathComponent("diagnostics.json")
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            if let data = try? JSONEncoder().encode(snapshot) {
+                try? data.write(to: url, options: .atomic)
+            }
+        }
     }
 
     // MARK: SF Symbol cache (menus are rebuilt on every right-click)
@@ -141,8 +196,11 @@ final class ExtensionState: @unchecked Sendable {
     private func scheduleVolumeRefresh(delay: TimeInterval) {
         lock.lock()
         pendingVolumeRefresh?.cancel()
-        let work = DispatchWorkItem {
+        let work = DispatchWorkItem { [weak self] in
             let roots = Self.mountedRoots()
+            self?.lock.lock()
+            self?.monitoredRootsCount = roots.count
+            self?.lock.unlock()
             DispatchQueue.main.async {
                 let controller = FIFinderSyncController.default()
                 if (controller.directoryURLs ?? []) != roots {
@@ -232,6 +290,7 @@ class FinderSync: FIFinderSync {
         }
 
         let elapsedMs = Double(DispatchTime.now().uptimeNanoseconds - start.uptimeNanoseconds) / 1_000_000
+        state.recordMenuBuilt(elapsedMs: elapsedMs)
         logger.debug("Built menu kind=\(menuKind.rawValue, privacy: .public) in \(elapsedMs, privacy: .public) ms")
         return rootMenu
     }
@@ -245,7 +304,13 @@ class FinderSync: FIFinderSync {
         menu.addItem(makeActionItem(L10n.copyAbsolutePath(lang), symbol: "doc.on.clipboard", kind: .copyPath, config: config))
 
         // 2. Send / Reference to AI Agent
-        let activeAgents = config.agents.filter(\.enabled)
+        let activeAgents = config.agents.filter { agent in
+            guard agent.enabled else { return false }
+            if agent.autoHideIfMissing && !config.availableAgentIDs.isEmpty {
+                return config.availableAgentIDs.contains(agent.id)
+            }
+            return true
+        }
         if !activeAgents.isEmpty {
             let aiTitle = L10n.sendToAIAgent(lang)
             let aiRoot = makeSubmenuItem(aiTitle, symbol: "sparkles", config: config)
@@ -300,7 +365,9 @@ class FinderSync: FIFinderSync {
             argument: config.defaultTerminal.rawValue,
             config: config
         ))
-        for term in [TerminalKind.iTerm2, .rex, .appleTerminal] where term != config.defaultTerminal {
+        let extraTerminals = (config.installedTerminals.isEmpty ? [.iTerm2, .rex, .appleTerminal] : config.installedTerminals)
+            .filter { $0 != config.defaultTerminal }
+        for term in extraTerminals {
             openMenu.addItem(makeActionItem(
                 L10n.terminalDisplayName(term, language: lang),
                 symbol: "apple.terminal",
@@ -317,7 +384,9 @@ class FinderSync: FIFinderSync {
             argument: config.defaultEditor.rawValue,
             config: config
         ))
-        for editor in [EditorKind.vscode, .antigravityIDE, .cursor, .zed] where editor != config.defaultEditor {
+        let extraEditors = (config.installedEditors.isEmpty ? [.vscode, .antigravityIDE, .cursor, .zed] : config.installedEditors)
+            .filter { $0 != config.defaultEditor }
+        for editor in extraEditors {
             openMenu.addItem(makeActionItem(editor.displayName, symbol: "hammer", kind: .openEditor, argument: editor.rawValue, config: config))
         }
         openRoot.submenu = openMenu

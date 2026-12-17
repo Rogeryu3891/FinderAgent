@@ -118,19 +118,19 @@ private struct GeneralTab: View {
                     Text(L10n.t(lang, zh: "一级菜单直接展开（推荐）", en: "Top-Level Direct (Recommended)")).tag(MenuStyle.flat)
                     Text(L10n.t(lang, zh: "折叠到 FinderAgent 子菜单", en: "Fold Under 'FinderAgent' Submenu")).tag(MenuStyle.submenu)
                 }
-                .onChange(of: state.config.menuStyle) { _, _ in state.persistConfig() }
+                .onChange(of: state.config.menuStyle) { _, _ in state.schedulePersistConfig() }
 
                 Toggle(L10n.t(lang, zh: "显示菜单图标 (SF Symbols)", en: "Show SF Symbol Icons"), isOn: $state.config.showIcons)
-                    .onChange(of: state.config.showIcons) { _, _ in state.persistConfig() }
+                    .onChange(of: state.config.showIcons) { _, _ in state.schedulePersistConfig() }
 
                 Toggle(L10n.t(lang, zh: "执行操作后显示系统通知", en: "Show macOS Notifications on Action"), isOn: $state.config.showNotifications)
-                    .onChange(of: state.config.showNotifications) { _, _ in state.persistConfig() }
+                    .onChange(of: state.config.showNotifications) { _, _ in state.schedulePersistConfig() }
 
                 Toggle(L10n.t(lang, zh: "启用「更多拷贝格式」(Shell / URL / 文件内容)", en: "Enable 'More Copy Formats' (Shell / URL / Content)"), isOn: $state.config.enableMoreCopyFormats)
-                    .onChange(of: state.config.enableMoreCopyFormats) { _, _ in state.persistConfig() }
+                    .onChange(of: state.config.enableMoreCopyFormats) { _, _ in state.schedulePersistConfig() }
 
                 Toggle(L10n.t(lang, zh: "启用实用工具 (SHA-256 / 切换隐藏文件)", en: "Enable Utilities (SHA-256 / Hidden Files)"), isOn: $state.config.enableUtilities)
-                    .onChange(of: state.config.enableUtilities) { _, _ in state.persistConfig() }
+                    .onChange(of: state.config.enableUtilities) { _, _ in state.schedulePersistConfig() }
             }
 
             Section(L10n.t(lang, zh: "默认开发者工具", en: "Default Developer Tools")) {
@@ -174,7 +174,7 @@ private struct GeneralTab: View {
                 }
 
                 Toggle(L10n.t(lang, zh: "自动检查 GitHub Release 更新", en: "Automatically check for GitHub Releases"), isOn: $state.config.autoCheckUpdates)
-                    .onChange(of: state.config.autoCheckUpdates) { _, _ in state.persistConfig() }
+                    .onChange(of: state.config.autoCheckUpdates) { _, _ in state.schedulePersistConfig() }
 
                 HStack(spacing: 10) {
                     updateStatusView
@@ -415,6 +415,7 @@ private struct AgentEditorSheet: View {
                     Toggle(L10n.t(lang, zh: "切到 App 后自动 ⌘V 粘贴到对话框", en: "Auto-paste (⌘V) into chat box after switching"), isOn: $draft.agent.autoPaste)
                 }
                 Toggle(L10n.t(lang, zh: "启动时同时拷贝 @路径 到剪贴板", en: "Also copy @Path to clipboard on launch"), isOn: $draft.agent.alsoCopyReference)
+                Toggle(L10n.t(lang, zh: "未检测到时在右键菜单中隐藏", en: "Auto-hide in Finder menu if not installed"), isOn: $draft.agent.autoHideIfMissing)
                 Toggle(L10n.t(lang, zh: "启用", en: "Enabled"), isOn: $draft.agent.enabled)
             }
             .formStyle(.grouped)
@@ -446,7 +447,7 @@ private struct TemplatesTab: View {
                     L10n.t(lang, zh: "启用「从剪贴板新建文件」(图片存 PNG，文本自动判后缀)", en: "Enable 'New File from Clipboard' (Images → PNG, Text → auto ext)"),
                     isOn: $state.config.enableClipboardNewFile
                 )
-                .onChange(of: state.config.enableClipboardNewFile) { _, _ in state.persistConfig() }
+                .onChange(of: state.config.enableClipboardNewFile) { _, _ in state.schedulePersistConfig() }
             }
 
             Section(L10n.t(lang, zh: "内置新建模板", en: "Built-In Templates")) {
@@ -461,7 +462,7 @@ private struct TemplatesTab: View {
                             } else {
                                 state.config.enabledBuiltInTemplates.removeAll { $0 == tpl }
                             }
-                            state.persistConfig()
+                            state.schedulePersistConfig()
                         }
                     ))
                 }
@@ -516,8 +517,25 @@ private struct DiagnosticsTab: View {
                 HStack {
                     Button(L10n.t(lang, zh: "立即同步配置", en: "Sync Config Now")) { state.persistConfig() }
                     Button(L10n.t(lang, zh: "重启 Finder", en: "Relaunch Finder")) { state.relaunchFinder() }
+                    Button(L10n.t(lang, zh: "查看更新日志", en: "Update Log")) { state.openUpdateLog() }
                     Spacer()
                     Button(L10n.t(lang, zh: "恢复默认设置", en: "Reset Defaults"), role: .destructive) { state.resetDefaults() }
+                }
+                HStack {
+                    Label(
+                        state.isMirrorSynced
+                            ? L10n.t(lang, zh: "主配置与扩展配置已同步", en: "Primary & extension configs in sync")
+                            : L10n.t(lang, zh: "扩展配置同步异常：\(state.mirrorSyncError ?? "不一致")", en: "Mirror sync issue: \(state.mirrorSyncError ?? "out of sync")"),
+                        systemImage: state.isMirrorSynced ? "checkmark.seal.fill" : "exclamationmark.triangle.fill"
+                    )
+                    .font(.caption)
+                    .foregroundStyle(state.isMirrorSynced ? Color.green : Color.orange)
+                    Spacer()
+                    if let diag = state.extensionDiagnostics {
+                        Text(L10n.t(lang, zh: "最近菜单耗时: \(String(format: "%.2f", diag.lastMenuBuildMs)) ms", en: "Last menu build: \(String(format: "%.2f", diag.lastMenuBuildMs)) ms"))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                 }
             }
 

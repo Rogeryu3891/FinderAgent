@@ -260,4 +260,50 @@ struct SharedCoreTests {
             #expect(err == .missingSHA256Asset)
         }
     }
+
+    @Test("TemplateEngine exclusive creation and clipboard payload writing avoid collisions")
+    func exclusiveCreationAndClipboardPayload() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("FinderAgentExclusive-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let first = try TemplateEngine.createBuiltInFile(template: .text, in: dir)
+        try "keep-original".write(to: first, atomically: true, encoding: .utf8)
+        let second = try TemplateEngine.createBuiltInFile(template: .text, in: dir)
+        #expect(first != second)
+        #expect((try String(contentsOf: first, encoding: .utf8)) == "keep-original")
+
+        let fixedDate = Date(timeIntervalSince1970: 1_700_000_000)
+        let clip1 = try TemplateEngine.writeClipboardPayload(.text("{\"ok\":true}"), in: dir, now: fixedDate)
+        let clip2 = try TemplateEngine.writeClipboardPayload(.text("{\"ok\":false}"), in: dir, now: fixedDate)
+        #expect(clip1.pathExtension == "json")
+        #expect(clip2.lastPathComponent.contains(" 2.json"))
+    }
+
+    @Test("TerminalLaunchOutcome, dynamic tool defaults, and ExtensionDiagnosticsSnapshot round-trip")
+    func terminalOutcomeAndDiagnosticsModel() throws {
+        #expect(TerminalLaunchOutcome.openedNeedsManualCommand(.warp, command: "codex").isSuccess)
+        #expect(!TerminalLaunchOutcome.failed(.kitty, reason: "missing").isSuccess)
+
+        if !ExecutableResolver.isTerminalInstalled(.kitty) {
+            let outcome = TerminalLauncher.launch(terminal: .kitty, inDirectory: "/tmp", command: "ls", allowFallback: false)
+            if case .failed(let kind, _) = outcome {
+                #expect(kind == .kitty)
+            } else {
+                Issue.record("Expected failed outcome when kitty is not installed")
+            }
+        }
+
+        let legacyJSON = #"{"version":1}"#.data(using: .utf8)!
+        let decoded = try JSONDecoder().decode(AppConfig.self, from: legacyJSON)
+        #expect(!decoded.installedTerminals.isEmpty)
+        #expect(!decoded.installedEditors.isEmpty)
+        #expect(decoded.availableAgentIDs.isEmpty)
+
+        let snap = ExtensionDiagnosticsSnapshot(lastMenuBuildMs: 1.45, lastMenuTimestamp: "2026-12-17T15:00:00Z", monitoredRootsCount: 2)
+        let encoded = try JSONEncoder().encode(snap)
+        let roundTrip = try JSONDecoder().decode(ExtensionDiagnosticsSnapshot.self, from: encoded)
+        #expect(roundTrip == snap)
+    }
 }
