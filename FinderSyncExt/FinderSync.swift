@@ -1,179 +1,274 @@
 import Cocoa
+import Darwin
 import FinderSync
 import os.log
 import SharedCore
 
 private let logger = Logger(subsystem: "com.finderagent.app.FinderSync", category: "FinderSync")
 
-@objc(FinderSync)
-class FinderSync: FIFinderSync {
-    private var config: AppConfig = .default
-    private let configStore = ConfigStore()
+// MARK: - Process-wide shared state
+//
+// Finder may instantiate the FIFinderSync principal class more than once in the
+// same extension process. Everything that must survive between "menu built" and
+// "menu item clicked" (config cache, tag -> action table, volume observers) lives
+// here instead of on the instance, so a click routed to a different instance can
+// still be resolved.
+final class ExtensionState: @unchecked Sendable {
+    static let shared = ExtensionState()
 
-    private struct MenuPayload {
+    struct Payload {
         let kind: ActionKind
         let argument: String?
-        let directClipboardHandler: (() -> Void)?
     }
 
-    private var tagPayloads: [Int: MenuPayload] = [:]
-    private var nextTag: Int = 1000
+    private let lock = NSLock()
+    private let configStore = ConfigStore()
+    private var cachedConfig: AppConfig = .default
+    private var cachedConfigMTime: Date?
+    private var hasLoadedConfig = false
+
+    // Stable tag table: one tag per distinct (kind, argument) pair for the whole
+    // process lifetime. Bounded by the number of distinct actions, never reset,
+    // so a tag handed to Finder can always be resolved.
+    private var tagsByKey: [String: Int] = [:]
+    private var payloadsByTag: [Int: Payload] = [:]
+    private var nextTag = 1000
+
+    private var symbolCache: [String: NSImage] = [:]
+    private var observersInstalled = false
+    private let volumeQueue = DispatchQueue(label: "com.finderagent.FinderSync.volumes", qos: .utility)
+    private var pendingVolumeRefresh: DispatchWorkItem?
+
+    private init() {}
+
+    // MARK: Config (cached; reloaded only when config.json mtime changes)
+
+    func config() -> AppConfig {
+        let url = configStore.primaryConfigURL
+        let mtime = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date
+
+        lock.lock()
+        defer { lock.unlock() }
+        if !hasLoadedConfig || mtime != cachedConfigMTime {
+            cachedConfig = configStore.load()
+            cachedConfigMTime = mtime
+            hasLoadedConfig = true
+        }
+        return cachedConfig
+    }
+
+    func invalidateConfig() {
+        lock.lock()
+        hasLoadedConfig = false
+        lock.unlock()
+    }
+
+    // MARK: Tag registry
+
+    func tag(for kind: ActionKind, argument: String?) -> Int {
+        let key = "\(kind.rawValue)|\(argument ?? "")"
+        lock.lock()
+        defer { lock.unlock() }
+        if let existing = tagsByKey[key] {
+            return existing
+        }
+        let assigned = nextTag
+        nextTag += 1
+        tagsByKey[key] = assigned
+        payloadsByTag[assigned] = Payload(kind: kind, argument: argument)
+        return assigned
+    }
+
+    func payload(for tag: Int) -> Payload? {
+        lock.lock()
+        defer { lock.unlock() }
+        return payloadsByTag[tag]
+    }
+
+    // MARK: SF Symbol cache (menus are rebuilt on every right-click)
+
+    func symbol(_ name: String) -> NSImage? {
+        lock.lock()
+        defer { lock.unlock() }
+        if let cached = symbolCache[name] {
+            return cached
+        }
+        let image = NSImage(systemSymbolName: name, accessibilityDescription: nil)
+        if let image {
+            symbolCache[name] = image
+        }
+        return image
+    }
+
+    // MARK: Observers & monitored directories (installed once per process)
+
+    func installObserversIfNeeded() {
+        lock.lock()
+        if observersInstalled {
+            lock.unlock()
+            return
+        }
+        observersInstalled = true
+        lock.unlock()
+
+        let wsCenter = NSWorkspace.shared.notificationCenter
+        for name in [NSWorkspace.didMountNotification, NSWorkspace.didUnmountNotification] {
+            wsCenter.addObserver(forName: name, object: nil, queue: nil) { [weak self] _ in
+                self?.scheduleVolumeRefresh(delay: 0.5)
+            }
+        }
+
+        DistributedNotificationCenter.default().addObserver(
+            forName: ConfigStore.configChangedNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            self?.invalidateConfig()
+            logger.notice("Config change notification received")
+        }
+    }
+
+    /// Registers "/" synchronously so menus work immediately, then enumerates
+    /// mounted volumes off the main thread without touching network shares.
+    func ensureMonitoredDirectories() {
+        let controller = FIFinderSyncController.default()
+        if (controller.directoryURLs ?? []).isEmpty {
+            controller.directoryURLs = [URL(fileURLWithPath: "/")]
+        }
+        scheduleVolumeRefresh(delay: 0)
+    }
+
+    private func scheduleVolumeRefresh(delay: TimeInterval) {
+        lock.lock()
+        pendingVolumeRefresh?.cancel()
+        let work = DispatchWorkItem {
+            let roots = Self.mountedRoots()
+            DispatchQueue.main.async {
+                let controller = FIFinderSyncController.default()
+                if (controller.directoryURLs ?? []) != roots {
+                    controller.directoryURLs = roots
+                }
+                logger.notice("Monitoring \(roots.count, privacy: .public) roots: \(roots.map(\.path).sorted().joined(separator: ", "), privacy: .public)")
+            }
+        }
+        pendingVolumeRefresh = work
+        lock.unlock()
+        volumeQueue.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    /// Uses getmntinfo(MNT_NOWAIT), which returns the kernel's cached mount table
+    /// and never blocks on a sleeping / unreachable SMB or NFS server (unlike
+    /// FileManager.mountedVolumeURLs with resource keys).
+    static func mountedRoots() -> Set<URL> {
+        var roots: Set<URL> = [URL(fileURLWithPath: "/")]
+        var buffer: UnsafeMutablePointer<statfs>?
+        let count = getmntinfo(&buffer, MNT_NOWAIT)
+        guard count > 0, let buffer else {
+            return roots
+        }
+
+        let dontBrowse = UInt32(MNT_DONTBROWSE)
+        for index in 0..<Int(count) {
+            let entry = buffer[index]
+            if entry.f_flags & dontBrowse != 0 {
+                continue
+            }
+            let mountPoint = withUnsafeBytes(of: entry.f_mntonname) { raw -> String in
+                guard let base = raw.bindMemory(to: CChar.self).baseAddress else { return "" }
+                return String(cString: base)
+            }
+            if mountPoint.isEmpty || mountPoint == "/" {
+                continue
+            }
+            if mountPoint.hasPrefix("/System/Volumes")
+                || mountPoint.hasPrefix("/Volumes/Recovery")
+                || mountPoint.contains(".timemachine")
+                || mountPoint.hasPrefix("/dev") {
+                continue
+            }
+            roots.insert(URL(fileURLWithPath: mountPoint, isDirectory: true))
+        }
+        return roots
+    }
+}
+
+// MARK: - FinderSync principal class
+
+@objc(FinderSync)
+class FinderSync: FIFinderSync {
+    private let state = ExtensionState.shared
 
     override init() {
         super.init()
-        reloadConfig()
-        updateMonitoredDirectories()
-        observeSystemNotifications()
-        logger.notice("FinderAgentSync initialized")
-    }
+        // Keep the extension warm: avoid AppKit automatic termination so the next
+        // right-click does not pay a cold start (Finder drops slow menu replies).
+        ProcessInfo.processInfo.disableAutomaticTermination("FinderAgent FinderSync menu provider")
+        ProcessInfo.processInfo.disableSuddenTermination()
 
-    deinit {
-        NSWorkspace.shared.notificationCenter.removeObserver(self)
-        DistributedNotificationCenter.default().removeObserver(self)
-    }
-
-    private func observeSystemNotifications() {
-        let wsCenter = NSWorkspace.shared.notificationCenter
-        wsCenter.addObserver(
-            self,
-            selector: #selector(volumesChanged(_:)),
-            name: NSWorkspace.didMountNotification,
-            object: nil
-        )
-        wsCenter.addObserver(
-            self,
-            selector: #selector(volumesChanged(_:)),
-            name: NSWorkspace.didUnmountNotification,
-            object: nil
-        )
-
-        DistributedNotificationCenter.default().addObserver(
-            self,
-            selector: #selector(configDidChange(_:)),
-            name: ConfigStore.configChangedNotification,
-            object: nil
-        )
-    }
-
-    @objc private func volumesChanged(_ notification: Notification) {
-        updateMonitoredDirectories()
-    }
-
-    @objc private func configDidChange(_ notification: Notification) {
-        reloadConfig()
-        logger.notice("Reloaded FinderAgent config via distributed notification")
-    }
-
-    private func reloadConfig() {
-        config = configStore.load()
-    }
-
-    private func updateMonitoredDirectories() {
-        var urls: Set<URL> = [URL(fileURLWithPath: "/")]
-        if let mounted = FileManager.default.mountedVolumeURLs(
-            includingResourceValuesForKeys: [.volumeNameKey, .volumeIsBrowsableKey],
-            options: [.skipHiddenVolumes]
-        ) {
-            for url in mounted {
-                let path = url.path
-                if path.hasPrefix("/Volumes/Recovery") || path.contains(".timemachine") {
-                    continue
-                }
-                urls.insert(url)
-            }
-        }
-        FIFinderSyncController.default().directoryURLs = urls
-        logger.notice("Monitoring \(urls.count, privacy: .public) roots: \(urls.map(\.path).sorted().joined(separator: ", "), privacy: .public)")
+        state.installObserversIfNeeded()
+        state.ensureMonitoredDirectories()
+        logger.notice("FinderAgentSync instance initialized")
     }
 
     override var toolbarItemName: String { "FinderAgent" }
-    override var toolbarItemToolTip: String { L10n.toolbarTooltip(config.language) }
+    override var toolbarItemToolTip: String { L10n.toolbarTooltip(state.config().language) }
     override var toolbarItemImage: NSImage {
-        NSImage(systemSymbolName: "sparkles", accessibilityDescription: "FinderAgent")
-            ?? NSImage(named: NSImage.actionTemplateName)!
+        state.symbol("sparkles") ?? NSImage(named: NSImage.actionTemplateName)!
     }
 
     override func menu(for menuKind: FIMenuKind) -> NSMenu? {
-        reloadConfig()
-        if tagPayloads.count > 400 {
-            tagPayloads.removeAll(keepingCapacity: true)
-            nextTag = 1000
-        }
+        let start = DispatchTime.now()
+        let config = state.config()
 
         let rootMenu = NSMenu(title: "FinderAgent")
         if config.menuStyle == .submenu && menuKind != .toolbarItemMenu {
-            let parent = makeSubmenuItem("FinderAgent", symbol: "sparkles")
+            let parent = makeSubmenuItem("FinderAgent", symbol: "sparkles", config: config)
             let sub = NSMenu(title: "FinderAgent")
-            populateMenu(sub)
+            populateMenu(sub, config: config)
             parent.submenu = sub
             rootMenu.addItem(parent)
-            return rootMenu
+        } else {
+            populateMenu(rootMenu, config: config)
         }
 
-        populateMenu(rootMenu)
+        let elapsedMs = Double(DispatchTime.now().uptimeNanoseconds - start.uptimeNanoseconds) / 1_000_000
+        logger.debug("Built menu kind=\(menuKind.rawValue, privacy: .public) in \(elapsedMs, privacy: .public) ms")
         return rootMenu
     }
 
-    private func populateMenu(_ menu: NSMenu) {
+    // MARK: Menu construction
+
+    private func populateMenu(_ menu: NSMenu, config: AppConfig) {
         let lang = config.language
 
-        // 1. Copy Absolute Path (instant direct copy)
-        menu.addItem(makeActionItem(
-            L10n.copyAbsolutePath(lang),
-            symbol: "doc.on.clipboard",
-            kind: .copyPath,
-            directClipboard: { [weak self] in
-                guard let self else { return }
-                let paths = self.effectivePaths()
-                guard !paths.isEmpty else { return }
-                self.copyDirect(paths.joined(separator: "\n"))
-            }
-        ))
+        // 1. Copy Absolute Path (handled in-process, zero latency)
+        menu.addItem(makeActionItem(L10n.copyAbsolutePath(lang), symbol: "doc.on.clipboard", kind: .copyPath, config: config))
 
-        // 2. Send / Reference to AI Agent submenu
+        // 2. Send / Reference to AI Agent
         let activeAgents = config.agents.filter(\.enabled)
         if !activeAgents.isEmpty {
             let aiTitle = L10n.sendToAIAgent(lang)
-            let aiRoot = makeSubmenuItem(aiTitle, symbol: "sparkles")
+            let aiRoot = makeSubmenuItem(aiTitle, symbol: "sparkles", config: config)
             let aiMenu = NSMenu(title: aiTitle)
             for agent in activeAgents {
-                let title = L10n.defaultAgentDisplayName(agent, language: lang)
-                if agent.mode == .copyReference {
-                    let prefix = agent.referencePrefix
-                    aiMenu.addItem(makeActionItem(
-                        title,
-                        symbol: agent.iconName,
-                        kind: .sendToAgent,
-                        argument: agent.id,
-                        directClipboard: { [weak self] in
-                            guard let self else { return }
-                            let refs = PathFormatter.aiReferences(self.effectivePaths(), prefix: prefix)
-                            self.copyDirect(refs)
-                        }
-                    ))
-                } else {
-                    aiMenu.addItem(makeActionItem(
-                        title,
-                        symbol: agent.iconName,
-                        kind: .sendToAgent,
-                        argument: agent.id
-                    ))
-                }
+                aiMenu.addItem(makeActionItem(
+                    L10n.defaultAgentDisplayName(agent, language: lang),
+                    symbol: agent.iconName,
+                    kind: .sendToAgent,
+                    argument: agent.id,
+                    config: config
+                ))
             }
             aiRoot.submenu = aiMenu
             menu.addItem(aiRoot)
         }
 
-        // 3. New File submenu (built-in + custom + clipboard)
+        // 3. New File
         let newFileTitle = L10n.newFile(lang)
-        let newFileRoot = makeSubmenuItem(newFileTitle, symbol: "doc.badge.plus")
+        let newFileRoot = makeSubmenuItem(newFileTitle, symbol: "doc.badge.plus", config: config)
         let newFileMenu = NSMenu(title: newFileTitle)
         if config.enableClipboardNewFile {
-            newFileMenu.addItem(makeActionItem(
-                L10n.newFromClipboard(lang),
-                symbol: "clipboard",
-                kind: .newFromClipboard
-            ))
+            newFileMenu.addItem(makeActionItem(L10n.newFromClipboard(lang), symbol: "clipboard", kind: .newFromClipboard, config: config))
             newFileMenu.addItem(.separator())
         }
         for tpl in config.enabledBuiltInTemplates {
@@ -181,132 +276,82 @@ class FinderSync: FIFinderSync {
                 L10n.templateDisplayName(tpl, language: lang),
                 symbol: "doc.text",
                 kind: .newBuiltInFile,
-                argument: tpl.rawValue
+                argument: tpl.rawValue,
+                config: config
             ))
         }
         if !config.customTemplateNames.isEmpty {
             newFileMenu.addItem(.separator())
             for customName in config.customTemplateNames {
-                newFileMenu.addItem(makeActionItem(
-                    customName,
-                    symbol: "doc.on.doc",
-                    kind: .newCustomTemplate,
-                    argument: customName
-                ))
+                newFileMenu.addItem(makeActionItem(customName, symbol: "doc.on.doc", kind: .newCustomTemplate, argument: customName, config: config))
             }
         }
         newFileRoot.submenu = newFileMenu
         menu.addItem(newFileRoot)
 
-        // 4. Open in Terminal / Editor
+        // 4. Open Here (terminals & editors)
         let openTitle = L10n.openHere(lang)
-        let openRoot = makeSubmenuItem(openTitle, symbol: "terminal")
+        let openRoot = makeSubmenuItem(openTitle, symbol: "terminal", config: config)
         let openMenu = NSMenu(title: openTitle)
-
         openMenu.addItem(makeActionItem(
             L10n.terminalItem(lang, name: L10n.terminalDisplayName(config.defaultTerminal, language: lang)),
             symbol: "terminal",
             kind: .openTerminal,
-            argument: config.defaultTerminal.rawValue
+            argument: config.defaultTerminal.rawValue,
+            config: config
         ))
-
         for term in [TerminalKind.iTerm2, .rex, .appleTerminal] where term != config.defaultTerminal {
             openMenu.addItem(makeActionItem(
                 L10n.terminalDisplayName(term, language: lang),
                 symbol: "apple.terminal",
                 kind: .openTerminal,
-                argument: term.rawValue
+                argument: term.rawValue,
+                config: config
             ))
         }
         openMenu.addItem(.separator())
-
         openMenu.addItem(makeActionItem(
             L10n.editorItem(lang, name: config.defaultEditor.displayName),
             symbol: "chevron.left.forwardslash.chevron.right",
             kind: .openEditor,
-            argument: config.defaultEditor.rawValue
+            argument: config.defaultEditor.rawValue,
+            config: config
         ))
-
         for editor in [EditorKind.vscode, .antigravityIDE, .cursor, .zed] where editor != config.defaultEditor {
-            openMenu.addItem(makeActionItem(
-                editor.displayName,
-                symbol: "hammer",
-                kind: .openEditor,
-                argument: editor.rawValue
-            ))
+            openMenu.addItem(makeActionItem(editor.displayName, symbol: "hammer", kind: .openEditor, argument: editor.rawValue, config: config))
         }
         openRoot.submenu = openMenu
         menu.addItem(openRoot)
 
-        // 5. More Copy Formats & Utilities
+        // 5. More Actions
         if config.enableMoreCopyFormats || config.enableUtilities {
             let moreTitle = L10n.moreActions(lang)
-            let moreRoot = makeSubmenuItem(moreTitle, symbol: "ellipsis.circle")
+            let moreRoot = makeSubmenuItem(moreTitle, symbol: "ellipsis.circle", config: config)
             let moreMenu = NSMenu(title: moreTitle)
             if config.enableMoreCopyFormats {
-                moreMenu.addItem(makeActionItem(
-                    L10n.copyShellPath(lang),
-                    symbol: "terminal.fill",
-                    kind: .copyShellPath,
-                    directClipboard: { [weak self] in
-                        guard let self else { return }
-                        self.copyDirect(self.effectivePaths().map(PathFormatter.shellEscaped).joined(separator: " "))
-                    }
-                ))
-                moreMenu.addItem(makeActionItem(
-                    L10n.copyFileURL(lang),
-                    symbol: "link",
-                    kind: .copyFileURL,
-                    directClipboard: { [weak self] in
-                        guard let self else { return }
-                        self.copyDirect(self.effectivePaths().map(PathFormatter.fileURLString).joined(separator: "\n"))
-                    }
-                ))
-                moreMenu.addItem(makeActionItem(
-                    L10n.copyNameOnly(lang),
-                    symbol: "textformat",
-                    kind: .copyFileName,
-                    directClipboard: { [weak self] in
-                        guard let self else { return }
-                        self.copyDirect(self.effectivePaths().map(PathFormatter.fileName).joined(separator: "\n"))
-                    }
-                ))
-                moreMenu.addItem(makeActionItem(
-                    L10n.copyFileContent(lang),
-                    symbol: "doc.plaintext",
-                    kind: .copyFileContent
-                ))
+                moreMenu.addItem(makeActionItem(L10n.copyShellPath(lang), symbol: "terminal.fill", kind: .copyShellPath, config: config))
+                moreMenu.addItem(makeActionItem(L10n.copyFileURL(lang), symbol: "link", kind: .copyFileURL, config: config))
+                moreMenu.addItem(makeActionItem(L10n.copyNameOnly(lang), symbol: "textformat", kind: .copyFileName, config: config))
+                moreMenu.addItem(makeActionItem(L10n.copyFileContent(lang), symbol: "doc.plaintext", kind: .copyFileContent, config: config))
             }
             if config.enableUtilities {
                 if config.enableMoreCopyFormats {
                     moreMenu.addItem(.separator())
                 }
-                moreMenu.addItem(makeActionItem(
-                    L10n.copySHA256(lang),
-                    symbol: "number.square",
-                    kind: .copySHA256
-                ))
-                moreMenu.addItem(makeActionItem(
-                    L10n.toggleHiddenFiles(lang),
-                    symbol: "eye",
-                    kind: .toggleHiddenFiles
-                ))
+                moreMenu.addItem(makeActionItem(L10n.copySHA256(lang), symbol: "number.square", kind: .copySHA256, config: config))
+                moreMenu.addItem(makeActionItem(L10n.toggleHiddenFiles(lang), symbol: "eye", kind: .toggleHiddenFiles, config: config))
             }
             moreMenu.addItem(.separator())
-            moreMenu.addItem(makeActionItem(
-                L10n.openSettings(lang),
-                symbol: "gearshape",
-                kind: .openSettings
-            ))
+            moreMenu.addItem(makeActionItem(L10n.openSettings(lang), symbol: "gearshape", kind: .openSettings, config: config))
             moreRoot.submenu = moreMenu
             menu.addItem(moreRoot)
         }
     }
 
-    private func makeSubmenuItem(_ title: String, symbol: String) -> NSMenuItem {
+    private func makeSubmenuItem(_ title: String, symbol: String, config: AppConfig) -> NSMenuItem {
         let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
         if config.showIcons {
-            item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+            item.image = state.symbol(symbol)
         }
         return item
     }
@@ -316,79 +361,97 @@ class FinderSync: FIFinderSync {
         symbol: String,
         kind: ActionKind,
         argument: String? = nil,
-        directClipboard: (() -> Void)? = nil
+        config: AppConfig
     ) -> NSMenuItem {
-        let tag = nextTag
-        nextTag += 1
-        tagPayloads[tag] = MenuPayload(
-            kind: kind,
-            argument: argument,
-            directClipboardHandler: directClipboard
-        )
-
+        // NSMenuItem.representedObject does not survive Finder's XPC bridge; only
+        // `tag` does. Tags are stable per (kind, argument) for the process lifetime.
         let item = NSMenuItem(title: title, action: #selector(handleTaggedMenuAction(_:)), keyEquivalent: "")
         item.target = self
-        item.tag = tag
+        item.tag = state.tag(for: kind, argument: argument)
         if config.showIcons {
-            item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+            item.image = state.symbol(symbol)
         }
         return item
     }
 
+    // MARK: Actions
+
     @objc private func handleTaggedMenuAction(_ sender: NSMenuItem) {
-        let tag = sender.tag
-        guard let payload = tagPayloads[tag] else {
-            logger.error("No payload found for clicked tag=\(tag, privacy: .public)")
+        guard let payload = state.payload(for: sender.tag) else {
+            logger.error("No payload for tag=\(sender.tag, privacy: .public)")
             return
         }
-        logger.notice("Handling action kind=\(payload.kind.rawValue, privacy: .public) arg=\(payload.argument ?? "nil", privacy: .public)")
+        logger.notice("Action kind=\(payload.kind.rawValue, privacy: .public) arg=\(payload.argument ?? "nil", privacy: .public)")
 
-        if let direct = payload.directClipboardHandler {
-            direct()
+        let context = currentContext()
+        let paths = context.selected.isEmpty ? [context.directory] : context.selected
+
+        // Pure clipboard actions run in-process: no host-app round trip.
+        switch payload.kind {
+        case .copyPath:
+            copyDirect(paths.joined(separator: "\n"))
             return
+        case .copyShellPath:
+            copyDirect(paths.map(PathFormatter.shellEscaped).joined(separator: " "))
+            return
+        case .copyFileURL:
+            copyDirect(paths.map(PathFormatter.fileURLString).joined(separator: "\n"))
+            return
+        case .copyFileName:
+            copyDirect(paths.map(PathFormatter.fileName).joined(separator: "\n"))
+            return
+        case .sendToAgent:
+            if let agentID = payload.argument,
+               let agent = state.config().agents.first(where: { $0.id == agentID }),
+               agent.mode == .copyReference {
+                copyDirect(PathFormatter.aiReferences(paths, prefix: agent.referencePrefix))
+                return
+            }
+        default:
+            break
         }
 
-        dispatchToHost(kind: payload.kind, argument: payload.argument)
+        dispatchToHost(kind: payload.kind, argument: payload.argument, context: context)
     }
 
     private func copyDirect(_ text: String) {
+        guard !text.isEmpty else { return }
         let pb = NSPasteboard.general
         pb.clearContents()
         pb.setString(text, forType: .string)
     }
 
     private func currentContext() -> (directory: String, selected: [String]) {
-        let ctrl = FIFinderSyncController.default()
-        let selected = (ctrl.selectedItemURLs() ?? []).map { PathFormatter.cleanPath($0.path) }
-        let targetDir: String
-        if let dir = ctrl.targetedURL() {
-            targetDir = PathFormatter.cleanPath(dir.path)
+        let controller = FIFinderSyncController.default()
+        let selected = (controller.selectedItemURLs() ?? []).map { PathFormatter.cleanPath($0.path) }
+        let directory: String
+        if let target = controller.targetedURL() {
+            directory = PathFormatter.cleanPath(target.path)
         } else if let first = selected.first {
-            targetDir = URL(fileURLWithPath: first).deletingLastPathComponent().path
+            directory = URL(fileURLWithPath: first).deletingLastPathComponent().path
         } else {
-            targetDir = NSHomeDirectory()
+            directory = NSHomeDirectory()
         }
-        return (targetDir, selected)
+        return (directory, selected)
     }
 
-    private func effectivePaths() -> [String] {
-        let ctx = currentContext()
-        return ctx.selected.isEmpty ? [ctx.directory] : ctx.selected
-    }
-
-    private func dispatchToHost(kind: ActionKind, argument: String? = nil) {
-        let ctx = currentContext()
-        let req = ActionRequest(
+    private func dispatchToHost(kind: ActionKind, argument: String?, context: (directory: String, selected: [String])) {
+        let request = ActionRequest(
             kind: kind,
-            targetDirectory: ctx.directory,
-            selectedPaths: ctx.selected,
+            targetDirectory: context.directory,
+            selectedPaths: context.selected,
             argument: argument
         )
-        guard let url = req.toURL() else {
+        guard let url = request.toURL() else {
             logger.error("Failed to build finderagent:// URL")
             return
         }
-        let ok = NSWorkspace.shared.open(url)
-        logger.notice("Dispatched URL to host ok=\(ok, privacy: .public)")
+        let configuration = NSWorkspace.OpenConfiguration()
+        configuration.activates = false
+        NSWorkspace.shared.open(url, configuration: configuration) { _, error in
+            if let error {
+                logger.error("Host dispatch failed: \(error.localizedDescription, privacy: .public)")
+            }
+        }
     }
 }

@@ -106,4 +106,16 @@ struct SharedCoreTests {
                 == "cd /tmp/demo"
         )
     }
+
+    @Test("AgentDispatcher computes streaming SHA-256 accurately")
+    func streamingSHA256() throws {
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("FinderAgentSHA-\(UUID().uuidString).txt")
+        try "hello".write(to: tmp, atomically: true, encoding: .utf8)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        #expect(
+            AgentDispatcher.sha256Hex(ofFileAt: tmp.path)
+                == "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+        )
+    }
 }

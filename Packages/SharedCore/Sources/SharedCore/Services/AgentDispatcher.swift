@@ -41,19 +41,29 @@ public final class AgentDispatcher {
             notify(config, title: L10n.t(lang, zh: "已拷贝名称", en: "Copied Name"), body: names)
 
         case .copyFileContent:
-            guard let first = paths.first,
-                  let data = FileManager.default.contents(atPath: first),
-                  let text = String(data: data, encoding: .utf8) else {
-                notify(config, title: L10n.t(lang, zh: "无法拷贝内容", en: "Cannot Copy Content"), body: L10n.t(lang, zh: "目标不是可读 UTF-8 文本文件", en: "Target is not a readable UTF-8 text file"))
-                return
+            guard let first = paths.first else { return }
+            // File I/O runs off the main thread; clipboard + notification hop back.
+            runInBackground {
+                let size = (try? FileManager.default.attributesOfItem(atPath: first))?[.size] as? Int ?? 0
+                guard size <= Self.maxCopyContentBytes,
+                      let data = FileManager.default.contents(atPath: first),
+                      let text = String(data: data, encoding: .utf8) else {
+                    return { self.notify(config, title: L10n.t(lang, zh: "无法拷贝内容", en: "Cannot Copy Content"), body: L10n.t(lang, zh: "目标不是 UTF-8 文本或超过 5 MB", en: "Not UTF-8 text or larger than 5 MB")) }
+                }
+                return {
+                    self.copyToClipboard(text)
+                    self.notify(config, title: L10n.t(lang, zh: "已拷贝文件内容", en: "Copied File Content"), body: PathFormatter.fileName(first))
+                }
             }
-            copyToClipboard(text)
-            notify(config, title: L10n.t(lang, zh: "已拷贝文件内容", en: "Copied File Content"), body: PathFormatter.fileName(first))
 
         case .copyMarkdownContext:
-            let md = PathFormatter.markdownContext(forPaths: paths)
-            copyToClipboard(md)
-            notify(config, title: L10n.t(lang, zh: "已拷贝 Markdown 上下文", en: "Copied Markdown Context"), body: L10n.t(lang, zh: "已打包 \(paths.count) 项，可直接粘贴给 AI", en: "Bundled \(paths.count) item(s) for AI chat"))
+            runInBackground {
+                let md = PathFormatter.markdownContext(forPaths: paths)
+                return {
+                    self.copyToClipboard(md)
+                    self.notify(config, title: L10n.t(lang, zh: "已拷贝 Markdown 上下文", en: "Copied Markdown Context"), body: L10n.t(lang, zh: "已打包 \(paths.count) 项，可直接粘贴给 AI", en: "Bundled \(paths.count) item(s) for AI chat"))
+                }
+            }
 
         case .newBuiltInFile:
             guard let id = request.argument,
@@ -156,9 +166,13 @@ public final class AgentDispatcher {
             notify(config, title: L10n.t(lang, zh: "已拷贝给 \(agentName)", en: "Copied for \(agentName)"), body: referenceText)
 
         case .copyMarkdownContext:
-            let md = PathFormatter.markdownContext(forPaths: paths)
-            copyToClipboard(md)
-            notify(config, title: L10n.t(lang, zh: "已拷贝 Markdown 上下文", en: "Copied Markdown Context"), body: L10n.t(lang, zh: "可直接粘贴给 \(agentName)", en: "Ready to paste into \(agentName)"))
+            runInBackground {
+                let md = PathFormatter.markdownContext(forPaths: paths)
+                return {
+                    self.copyToClipboard(md)
+                    self.notify(config, title: L10n.t(lang, zh: "已拷贝 Markdown 上下文", en: "Copied Markdown Context"), body: L10n.t(lang, zh: "可直接粘贴给 \(agentName)", en: "Ready to paste into \(agentName)"))
+                }
+            }
 
         case .launchCLI:
             if agent.alsoCopyReference {
@@ -264,29 +278,62 @@ public final class AgentDispatcher {
         kill.arguments = ["Finder"]
         try? kill.run()
 
-        notify(config, title: "Finder 隐藏文件", body: next ? "已显示隐藏文件" : "已隐藏系统文件")
+        let lang = config.language
+        notify(
+            config,
+            title: L10n.t(lang, zh: "Finder 隐藏文件", en: "Finder Hidden Files"),
+            body: next
+                ? L10n.t(lang, zh: "已显示隐藏文件", en: "Hidden files are now visible")
+                : L10n.t(lang, zh: "已隐藏系统文件", en: "Hidden files are now hidden")
+        )
+    }
+
+    static let maxCopyContentBytes = 5 * 1024 * 1024
+    private static let workQueue = DispatchQueue(label: "com.finderagent.dispatcher.work", qos: .userInitiated)
+
+    /// Runs `work` on a background queue; the returned closure runs on main.
+    private func runInBackground(_ work: @escaping () -> (() -> Void)) {
+        Self.workQueue.async {
+            let onMain = work()
+            DispatchQueue.main.async(execute: onMain)
+        }
+    }
+
+    /// Streams the file in 1 MB chunks so multi-GB files never load into memory.
+    public static func sha256Hex(ofFileAt path: String) -> String? {
+        guard let handle = FileHandle(forReadingAtPath: path) else { return nil }
+        defer { try? handle.close() }
+        var hasher = SHA256()
+        while true {
+            guard let chunk = try? handle.read(upToCount: 1 << 20), !chunk.isEmpty else { break }
+            hasher.update(data: chunk)
+        }
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
 
     private func copySHA256(for paths: [String], config: AppConfig) {
-        var lines: [String] = []
-        for path in paths {
-            var isDir: ObjCBool = false
-            guard FileManager.default.fileExists(atPath: path, isDirectory: &isDir), !isDir.boolValue else {
-                continue
-            }
-            if let data = FileManager.default.contents(atPath: path) {
-                let digest = SHA256.hash(data: data)
-                let hex = digest.map { String(format: "%02x", $0) }.joined()
+        let lang = config.language
+        runInBackground {
+            var lines: [String] = []
+            for path in paths {
+                var isDir: ObjCBool = false
+                guard FileManager.default.fileExists(atPath: path, isDirectory: &isDir), !isDir.boolValue,
+                      let hex = Self.sha256Hex(ofFileAt: path) else {
+                    continue
+                }
                 lines.append(paths.count == 1 ? hex : "\(hex)  \(PathFormatter.fileName(path))")
             }
+            guard !lines.isEmpty else {
+                return {
+                    self.notify(config, title: L10n.t(lang, zh: "无法计算 SHA-256", en: "Cannot Compute SHA-256"), body: L10n.t(lang, zh: "请选择具体文件而非文件夹", en: "Select files, not folders"))
+                }
+            }
+            let out = lines.joined(separator: "\n")
+            return {
+                self.copyToClipboard(out)
+                self.notify(config, title: L10n.t(lang, zh: "已拷贝 SHA-256", en: "Copied SHA-256"), body: out)
+            }
         }
-        guard !lines.isEmpty else {
-            notify(config, title: "无法计算 SHA-256", body: "请选择具体文件而非文件夹")
-            return
-        }
-        let out = lines.joined(separator: "\n")
-        copyToClipboard(out)
-        notify(config, title: "已拷贝 SHA-256", body: out)
     }
 
     public static func isAccessibilityTrusted() -> Bool {
@@ -320,8 +367,13 @@ public final class AgentDispatcher {
 
     private func notify(_ config: AppConfig, title: String, body: String) {
         guard config.showNotifications else { return }
-        let safeTitle = title.replacingOccurrences(of: "\"", with: "\\\"")
-        let safeBody = body.replacingOccurrences(of: "\n", with: " ").replacingOccurrences(of: "\"", with: "\\\"")
+        let safeTitle = title
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+        let safeBody = body
+            .replacingOccurrences(of: "\n", with: " ")
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
         process.arguments = ["-e", "display notification \"\(safeBody)\" with title \"\(safeTitle)\""]

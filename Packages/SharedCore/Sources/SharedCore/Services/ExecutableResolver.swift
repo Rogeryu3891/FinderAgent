@@ -2,6 +2,34 @@ import AppKit
 import Foundation
 
 public enum ExecutableResolver {
+    // Lookups hit the filesystem and LaunchServices; SwiftUI re-renders call them
+    // many times per second, so results are memoized with a short TTL.
+    private static let cacheLock = NSLock()
+    private static var executableCache: [String: (value: String?, at: Date)] = [:]
+    private static var appCache: [String: (value: URL?, at: Date)] = [:]
+    private static let cacheTTL: TimeInterval = 30
+
+    public static func invalidateCache() {
+        cacheLock.lock()
+        executableCache.removeAll()
+        appCache.removeAll()
+        cacheLock.unlock()
+    }
+
+    private static func cached<T>(_ store: inout [String: (value: T, at: Date)], key: String, compute: () -> T) -> T {
+        cacheLock.lock()
+        if let hit = store[key], Date().timeIntervalSince(hit.at) < cacheTTL {
+            cacheLock.unlock()
+            return hit.value
+        }
+        cacheLock.unlock()
+        let value = compute()
+        cacheLock.lock()
+        store[key] = (value, Date())
+        cacheLock.unlock()
+        return value
+    }
+
     public static func defaultSearchDirectories() -> [String] {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
         return [
@@ -18,6 +46,10 @@ public enum ExecutableResolver {
     }
 
     public static func resolveExecutable(_ command: String) -> String? {
+        cached(&executableCache, key: command) { uncachedResolveExecutable(command) }
+    }
+
+    private static func uncachedResolveExecutable(_ command: String) -> String? {
         let trimmed = command.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
         let fm = FileManager.default
@@ -42,6 +74,11 @@ public enum ExecutableResolver {
     }
 
     public static func resolveAppBundle(_ appNames: [String], bundleIdentifiers: [String] = []) -> URL? {
+        let key = (bundleIdentifiers + ["|"] + appNames).joined(separator: ",")
+        return cached(&appCache, key: key) { uncachedResolveAppBundle(appNames, bundleIdentifiers: bundleIdentifiers) }
+    }
+
+    private static func uncachedResolveAppBundle(_ appNames: [String], bundleIdentifiers: [String]) -> URL? {
         for bundleID in bundleIdentifiers {
             if let found = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) {
                 return found

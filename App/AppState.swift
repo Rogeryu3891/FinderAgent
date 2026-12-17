@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import FinderSync
 import Foundation
 import SharedCore
@@ -53,25 +54,50 @@ final class AppState: ObservableObject {
     }
 
     func refreshDiagnostics() {
+        ExecutableResolver.invalidateCache()
         isExtensionEnabled = FIFinderSyncController.isExtensionEnabled
         isAccessibilityGranted = AgentDispatcher.isAccessibilityTrusted()
-        var vols: [String] = ["/ (Local Root)"]
-        if let mounted = FileManager.default.mountedVolumeURLs(
-            includingResourceValuesForKeys: [.volumeLocalizedFormatDescriptionKey, .volumeIsLocalKey],
-            options: [.skipHiddenVolumes]
-        ) {
-            for url in mounted {
-                let path = url.path
-                if path == "/" || path.hasPrefix("/Volumes/Recovery") || path.contains(".timemachine") {
-                    continue
-                }
-                let vals = try? url.resourceValues(forKeys: [.volumeLocalizedFormatDescriptionKey, .volumeIsLocalKey])
-                let kind = (vals?.volumeIsLocal == false) ? "Network / SMB" : (vals?.volumeLocalizedFormatDescription ?? "Local")
-                vols.append("\(path) (\(kind))")
+        config.customTemplateNames = configStore.scanCustomTemplateNames()
+
+        // Non-blocking mount table lookup (MNT_NOWAIT avoids hanging on sleeping SMB servers)
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let vols = AppState.readMountedVolumesNonBlocking()
+            DispatchQueue.main.async {
+                self?.monitoredVolumes = vols
             }
         }
-        monitoredVolumes = vols
-        config.customTemplateNames = configStore.scanCustomTemplateNames()
+    }
+
+    private nonisolated static func readMountedVolumesNonBlocking() -> [String] {
+        var vols: [String] = ["/ (Local Root)"]
+        var buffer: UnsafeMutablePointer<statfs>?
+        let count = getmntinfo(&buffer, MNT_NOWAIT)
+        guard count > 0, let buffer else { return vols }
+
+        let dontBrowse = UInt32(MNT_DONTBROWSE)
+        let localFlag = UInt32(MNT_LOCAL)
+        for index in 0..<Int(count) {
+            let entry = buffer[index]
+            if entry.f_flags & dontBrowse != 0 { continue }
+            let mountPoint = withUnsafeBytes(of: entry.f_mntonname) { raw -> String in
+                guard let base = raw.bindMemory(to: CChar.self).baseAddress else { return "" }
+                return String(cString: base)
+            }
+            if mountPoint.isEmpty || mountPoint == "/"
+                || mountPoint.hasPrefix("/System/Volumes")
+                || mountPoint.hasPrefix("/Volumes/Recovery")
+                || mountPoint.contains(".timemachine")
+                || mountPoint.hasPrefix("/dev") {
+                continue
+            }
+            let fsType = withUnsafeBytes(of: entry.f_fstypename) { raw -> String in
+                guard let base = raw.bindMemory(to: CChar.self).baseAddress else { return "" }
+                return String(cString: base)
+            }
+            let kind = (entry.f_flags & localFlag == 0) ? "Network / \(fsType)" : fsType.uppercased()
+            vols.append("\(mountPoint) (\(kind))")
+        }
+        return vols.sorted()
     }
 
     func openTemplatesFolder() {
