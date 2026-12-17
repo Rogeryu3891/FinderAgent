@@ -6,7 +6,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Rogeryu3891/FinderAgent/releases/latest">下载最新版本 (v0.1)</a> ·
+  <a href="https://github.com/Rogeryu3891/FinderAgent/releases/latest">下载最新版本 (v0.20)</a> ·
   <a href="#核心功能">核心功能</a> ·
   <a href="#安装与授权指南">安装与授权</a> ·
   <a href="#从源码构建">从源码构建</a>
@@ -74,9 +74,9 @@
 ## 安装与授权指南
 
 ### 方式一：直接下载 Release 安装包（Apple Silicon）
-1. 前往 [Releases 页面](https://github.com/Rogeryu3891/FinderAgent/releases/latest) 下载 `FinderAgent-0.1-arm64.dmg`。
+1. 前往 [Releases 页面](https://github.com/Rogeryu3891/FinderAgent/releases/latest) 下载 `FinderAgent-0.20-arm64.dmg`。
 2. 打开 DMG，将 **`FinderAgent.app`** 拖入 **`Applications（应用程序）`**。
-3. 由于 v0.1 采用开源本地签名（尚未经过 Apple 公证），首次安装请在终端执行一次去除隔离属性：
+3. 由于 v0.20 采用开源本地签名（尚未经过 Apple 公证），首次安装请在终端执行一次去除隔离属性：
    ```zsh
    xattr -cr /Applications/FinderAgent.app
    ```
@@ -119,7 +119,7 @@ open /Applications/FinderAgent.app
 本地打包 `.dmg` 发布包：
 
 ```zsh
-./scripts/package_dmg.sh 0.1
+./scripts/package_dmg.sh 0.20
 ```
 
 运行单元测试：
