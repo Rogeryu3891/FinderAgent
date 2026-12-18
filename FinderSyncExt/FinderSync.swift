@@ -182,7 +182,11 @@ final class ExtensionState: @unchecked Sendable {
         lock.unlock()
 
         let wsCenter = NSWorkspace.shared.notificationCenter
-        for name in [NSWorkspace.didMountNotification, NSWorkspace.didUnmountNotification] {
+        for name in [
+            NSWorkspace.didMountNotification,
+            NSWorkspace.didUnmountNotification,
+            NSWorkspace.didWakeNotification
+        ] {
             wsCenter.addObserver(forName: name, object: nil, queue: nil) { [weak self] _ in
                 self?.scheduleVolumeRefresh(delay: 0.5)
             }
@@ -198,14 +202,25 @@ final class ExtensionState: @unchecked Sendable {
         }
     }
 
-    /// Registers "/" synchronously so menus work immediately, then enumerates
-    /// mounted volumes off the main thread without touching network shares.
+    /// Registers "/" and all currently mounted volumes synchronously in a single
+    /// call via kernel-cached `getmntinfo(MNT_NOWAIT)` (<0.1ms, never blocks on
+    /// sleeping SMB/NFS shares), eliminating the cold-start race on external/SMB
+    /// volumes. Also pre-warms the config cache off-main.
     func ensureMonitoredDirectories() {
+        let roots = Self.mountedRoots()
+        lock.lock()
+        monitoredRootsCount = roots.count
+        lock.unlock()
+
         let controller = FIFinderSyncController.default()
-        if (controller.directoryURLs ?? []).isEmpty {
-            controller.directoryURLs = [URL(fileURLWithPath: "/")]
+        if (controller.directoryURLs ?? []) != roots {
+            controller.directoryURLs = roots
         }
-        scheduleVolumeRefresh(delay: 0)
+        logger.notice("Monitoring \(roots.count, privacy: .public) roots (sync init): \(roots.map(\.path).sorted().joined(separator: ", "), privacy: .public)")
+
+        volumeQueue.async { [weak self] in
+            _ = self?.config()
+        }
     }
 
     private func scheduleVolumeRefresh(delay: TimeInterval) {
