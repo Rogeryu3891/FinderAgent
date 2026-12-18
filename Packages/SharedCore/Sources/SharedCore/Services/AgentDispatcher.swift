@@ -2,6 +2,7 @@ import AppKit
 import ApplicationServices
 import CryptoKit
 import Foundation
+import Security
 
 public final class AgentDispatcher {
     private let configStore: ConfigStore
@@ -321,10 +322,22 @@ public final class AgentDispatcher {
                     DispatchQueue.main.async {
                         guard Self.isAccessibilityTrusted() else {
                             Self.requestAccessibilityPermission()
+                            let wasGrantedBefore = UserDefaults.standard.bool(forKey: "FinderAgent.wasAccessibilityGranted")
+                            let body = wasGrantedBefore
+                                ? L10n.t(
+                                    lang,
+                                    zh: "按 ⌘V 粘贴；版本更新后请在系统设置中先点「-」删旧 FinderAgent 再点「+」重加",
+                                    en: "Press ⌘V now; after updating, remove old FinderAgent (-) and re-add (+) in Settings"
+                                )
+                                : L10n.t(
+                                    lang,
+                                    zh: "按 ⌘V 粘贴；在「辅助功能」勾选 FinderAgent 后可自动粘贴",
+                                    en: "Press ⌘V now; enable FinderAgent in Accessibility for auto-paste"
+                                )
                             self.notify(
                                 config,
                                 title: L10n.t(lang, zh: "已拷贝 @路径并切到 \(agentName)", en: "Copied @Path & Switched to \(agentName)"),
-                                body: L10n.t(lang, zh: "按 ⌘V 粘贴；在「辅助功能」勾选 FinderAgent 后可自动粘贴", en: "Press ⌘V now; enable FinderAgent in Accessibility for auto-paste")
+                                body: body
                             )
                             return
                         }
@@ -558,6 +571,21 @@ public final class AgentDispatcher {
 
     public static func isAccessibilityTrusted() -> Bool {
         AXIsProcessTrusted()
+    }
+
+    public static func isAdHocSigned(bundleURL: URL = Bundle.main.bundleURL) -> Bool {
+        var staticCode: SecStaticCode?
+        guard SecStaticCodeCreateWithPath(bundleURL as CFURL, [], &staticCode) == errSecSuccess,
+              let code = staticCode else {
+            return false
+        }
+        var infoCF: CFDictionary?
+        guard SecCodeCopySigningInformation(code, SecCSFlags(rawValue: kSecCSSigningInformation), &infoCF) == errSecSuccess,
+              let info = infoCF as? [String: Any] else {
+            return false
+        }
+        let flags = (info[kSecCodeInfoFlags as String] as? UInt32) ?? 0
+        return (flags & 0x0002) != 0
     }
 
     public static func requestAccessibilityPermission() {

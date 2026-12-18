@@ -44,6 +44,7 @@ swiftc -parse-as-library \
   -framework ApplicationServices \
   -framework Foundation \
   -framework CryptoKit \
+  -framework Security \
   -framework UserNotifications \
   "${SHARED_SOURCES[@]}" \
   -o "$BUILD_DIR/modules/libSharedCore.dylib"

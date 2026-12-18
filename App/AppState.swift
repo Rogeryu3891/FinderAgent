@@ -19,6 +19,8 @@ final class AppState: ObservableObject {
     @Published var config: AppConfig
     @Published var isExtensionEnabled: Bool = false
     @Published var isAccessibilityGranted: Bool = false
+    @Published var isCurrentBuildAdHocSigned: Bool = false
+    @Published var needsAccessibilityRegrantAfterUpdate: Bool = false
     @Published var monitoredVolumes: [String] = []
     @Published var statusMessage: String = ""
     @Published var editingDraft: AgentDraft?
@@ -32,6 +34,7 @@ final class AppState: ObservableObject {
     let dispatcher: AgentDispatcher
 
     private let configLoadedCleanly: Bool
+    private let cachedAdHocSigned: Bool
     private var lastNotifiedTag: String?
     private nonisolated(unsafe) var updateTimer: Timer?
     private var updateCheckTask: Task<Void, Never>?
@@ -41,6 +44,8 @@ final class AppState: ObservableObject {
 
     init() {
         self.currentAppVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.24"
+        self.cachedAdHocSigned = AgentDispatcher.isAdHocSigned()
+        self.isCurrentBuildAdHocSigned = self.cachedAdHocSigned
         self.dispatcher = AgentDispatcher(configStore: configStore)
         self.configStore.ensureDirectories()
 
@@ -264,6 +269,15 @@ final class AppState: ObservableObject {
         ExecutableResolver.invalidateCache()
         isExtensionEnabled = FIFinderSyncController.isExtensionEnabled
         isAccessibilityGranted = AgentDispatcher.isAccessibilityTrusted()
+        let defaults = UserDefaults.standard
+        if isAccessibilityGranted {
+            defaults.set(true, forKey: "FinderAgent.wasAccessibilityGranted")
+            defaults.set(currentAppVersion, forKey: "FinderAgent.lastAccessibilityVersion")
+            needsAccessibilityRegrantAfterUpdate = false
+        } else {
+            let wasGrantedBefore = defaults.bool(forKey: "FinderAgent.wasAccessibilityGranted")
+            needsAccessibilityRegrantAfterUpdate = wasGrantedBefore && cachedAdHocSigned
+        }
         isMirrorSynced = configStore.isMirrorInSync()
         config.customTemplateNames = configStore.scanCustomTemplateNames()
         syncDetectedToolsIntoConfig(saveIfChanged: configLoadedCleanly)
@@ -407,6 +421,10 @@ final class AppState: ObservableObject {
             NSWorkspace.shared.open(url)
         }
         refreshDiagnostics()
+    }
+
+    func revealAppInFinder() {
+        NSWorkspace.shared.activateFileViewerSelecting([Bundle.main.bundleURL])
     }
 
     func relaunchFinder() {

@@ -81,6 +81,43 @@ struct MainSettingsView: View {
                 .clipShape(RoundedRectangle(cornerRadius: 10))
             }
 
+            if state.needsAccessibilityRegrantAfterUpdate {
+                HStack(spacing: 10) {
+                    Image(systemName: "exclamationmark.shield.fill")
+                        .foregroundStyle(Color.orange)
+                        .font(.title3)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(L10n.t(
+                            lang,
+                            zh: "版本更新后辅助功能权限已失效（临时签名变更）",
+                            en: "Accessibility permission reset after update (ad-hoc signature changed)"
+                        ))
+                        .font(.subheadline.weight(.semibold))
+                        Text(L10n.t(
+                            lang,
+                            zh: "请在 System & App Protection Override 中先点「-」删除旧的 FinderAgent，再点「+」重新添加。",
+                            en: "In System & App Protection Override, remove old FinderAgent (-), then add it back (+)."
+                        ))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button(L10n.t(lang, zh: "定位 App", en: "Reveal App")) {
+                        state.revealAppInFinder()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    Button(L10n.t(lang, zh: "打开设置", en: "Open Settings")) {
+                        state.requestAccessibility()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                }
+                .padding(10)
+                .background(Color.orange.opacity(0.12))
+                .clipShape(RoundedRectangle(cornerRadius: 10))
+            }
+
             TabView {
                 GeneralTab(state: state)
                     .tabItem { Label(L10n.t(lang, zh: "通用", en: "General"), systemImage: "gearshape") }
@@ -549,9 +586,23 @@ private struct DiagnosticsTab: View {
                     )
                     .foregroundStyle(state.isAccessibilityGranted ? Color.green : Color.orange)
                     Spacer()
+                    if !state.isAccessibilityGranted {
+                        Button(L10n.t(lang, zh: "定位 App", en: "Reveal App")) {
+                            state.revealAppInFinder()
+                        }
+                    }
                     Button(L10n.t(lang, zh: "开启辅助功能", en: "Grant Accessibility")) {
                         state.requestAccessibility()
                     }
+                }
+                if !state.isAccessibilityGranted && (state.needsAccessibilityRegrantAfterUpdate || state.isCurrentBuildAdHocSigned) {
+                    Text(L10n.t(
+                        lang,
+                        zh: "提示：若系统列表中已存在 FinderAgent 但仍显示未授权，因新版本临时签名哈希已变更，请选中旧条目点左下角「-」删除后，再点「+」重新添加。",
+                        en: "Tip: If FinderAgent is already listed but still shows Not Granted, its ad-hoc signature changed after updating. Select it, click \"-\" to remove the stale entry, then click \"+\" to re-add."
+                    ))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
                 }
             }
 
