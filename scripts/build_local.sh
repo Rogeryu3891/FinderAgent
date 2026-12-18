@@ -10,6 +10,14 @@ INSTALL_PATH="/Applications/FinderAgent.app"
 SKIP_INSTALL="${SKIP_INSTALL:-0}"
 APP_VERSION="${APP_VERSION:-$(tr -d '[:space:]' < "$ROOT_DIR/VERSION")}"
 APP_BUILD="${APP_BUILD:-$(git -C "$ROOT_DIR" rev-list --count HEAD 2>/dev/null || echo 5)}"
+DEFAULT_CERT_NAME="FinderAgent Local Dev"
+if [[ -z "${SIGN_IDENTITY:-}" ]]; then
+  if security find-identity -v -p codesigning 2>/dev/null | grep -Fq "\"$DEFAULT_CERT_NAME\""; then
+    SIGN_IDENTITY="$DEFAULT_CERT_NAME"
+  else
+    SIGN_IDENTITY="-"
+  fi
+fi
 
 rm -rf "$BUILD_DIR"
 mkdir -p "$STAGE_DIR" "$BUILD_DIR/modules"
@@ -92,10 +100,15 @@ if [[ "$ACTUAL_APP_VER" != "$APP_VERSION" || "$ACTUAL_EXT_VER" != "$APP_VERSION"
   exit 1
 fi
 
-echo "==> Signing frameworks, appex, and app..."
-codesign --force --sign - "$OUT_APP/Contents/Frameworks/libSharedCore.dylib"
-codesign --force --sign - --entitlements "$STAGE_DIR/FinderSyncExt/FinderSyncExt.entitlements" "$OUT_APPEX"
-codesign --force --sign - "$OUT_APP"
+echo "==> Signing frameworks, appex, and app (identity: $SIGN_IDENTITY)..."
+if [[ "$SIGN_IDENTITY" == "-" ]]; then
+  echo "    Note: using ad-hoc signing (macOS Accessibility permission resets after rebuild)."
+  echo "    Tip: create a self-signed Code Signing cert named '$DEFAULT_CERT_NAME' in Keychain Access"
+  echo "         or pass SIGN_IDENTITY='...' to preserve permissions across updates."
+fi
+codesign --force --sign "$SIGN_IDENTITY" "$OUT_APP/Contents/Frameworks/libSharedCore.dylib"
+codesign --force --sign "$SIGN_IDENTITY" --entitlements "$STAGE_DIR/FinderSyncExt/FinderSyncExt.entitlements" "$OUT_APPEX"
+codesign --force --sign "$SIGN_IDENTITY" "$OUT_APP"
 codesign --verify --deep --strict "$OUT_APP"
 
 if [[ "$SKIP_INSTALL" == "1" ]]; then
