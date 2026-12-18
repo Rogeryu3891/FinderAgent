@@ -5,13 +5,30 @@ import Foundation
 
 public final class AgentDispatcher {
     private let configStore: ConfigStore
+    private let configLock = NSLock()
+    private var cachedConfig: AppConfig?
+    private var cachedConfigMTime: Date?
 
     public init(configStore: ConfigStore = ConfigStore()) {
         self.configStore = configStore
     }
 
-    public func dispatch(_ request: ActionRequest) {
-        let config = configStore.load()
+    private func loadConfigCached() -> AppConfig {
+        let url = configStore.primaryConfigURL
+        let mtime = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date
+        configLock.lock()
+        defer { configLock.unlock() }
+        if let cached = cachedConfig, mtime == cachedConfigMTime {
+            return cached
+        }
+        let loaded = configStore.load()
+        cachedConfig = loaded
+        cachedConfigMTime = mtime
+        return loaded
+    }
+
+    public func dispatch(_ request: ActionRequest, configOverride: AppConfig? = nil) {
+        let config = configOverride ?? loadConfigCached()
         let paths = request.effectivePaths.map(PathFormatter.cleanPath)
         let lang = config.language
 
@@ -130,14 +147,84 @@ public final class AgentDispatcher {
         case .sendToAgent:
             guard let agentID = request.argument,
                   let agent = config.agents.first(where: { $0.id == agentID }) else { return }
-            if agent.mode == .copyReference || agent.mode == .copyMarkdownContext || agent.mode == .openDesktopApp {
-                let fallbackDir = PathFormatter.cleanPath(request.targetDirectory)
-                executeAgent(agent, request: request, workingDir: fallbackDir, paths: paths, config: config)
-            } else {
-                runInBackground(queue: Self.fileOpsQueue) {
-                    let dirURL = self.resolveWorkingDirectory(for: request)
+            let agentName = L10n.defaultAgentDisplayName(agent, language: lang)
+            switch agent.mode {
+            case .copyReference:
+                let referenceText = PathFormatter.aiReferences(paths, prefix: agent.referencePrefix)
+                copyToClipboard(referenceText)
+                notify(config, title: L10n.t(lang, zh: "已拷贝给 \(agentName)", en: "Copied for \(agentName)"), body: referenceText)
+
+            case .copyMarkdownContext:
+                runInBackground(queue: Self.heavyQueue) {
+                    let md = PathFormatter.markdownContext(forPaths: paths)
                     return {
-                        self.executeAgent(agent, request: request, workingDir: dirURL.path, paths: paths, config: config)
+                        self.copyToClipboard(md)
+                        self.notify(config, title: L10n.t(lang, zh: "已拷贝 Markdown 上下文", en: "Copied Markdown Context"), body: L10n.t(lang, zh: "可直接粘贴给 \(agentName)", en: "Ready to paste into \(agentName)"))
+                    }
+                }
+
+            case .openDesktopApp:
+                let fallbackDir = PathFormatter.cleanPath(request.targetDirectory)
+                executeDesktopAppAgent(agent, agentName: agentName, workingDir: fallbackDir, paths: paths, config: config)
+
+            case .launchCLI:
+                let referenceText = PathFormatter.aiReferences(paths, prefix: agent.referencePrefix)
+                if agent.alsoCopyReference {
+                    copyToClipboard(referenceText)
+                }
+                let resolvedCmd = resolveCLICommand(agent.commandOrApp)
+                runInBackground(queue: Self.fileOpsQueue) {
+                    let workingDir = self.resolveWorkingDirectory(for: request).path
+                    let outcome = TerminalLauncher.launch(terminal: config.defaultTerminal, inDirectory: workingDir, command: resolvedCmd)
+                    return {
+                        switch outcome {
+                        case .executedCommand, .openedDirectoryOnly:
+                            let suffix = agent.alsoCopyReference ? L10n.t(lang, zh: "（@路径已放入剪贴板，按 ⌘V 即可引用）", en: " (@path copied, press ⌘V to paste)") : ""
+                            self.notify(config, title: L10n.t(lang, zh: "正在启动 \(agentName)", en: "Launching \(agentName)"), body: "\(workingDir)\(suffix)")
+                        case .openedNeedsManualCommand(let term, let cmd):
+                            let note = agent.alsoCopyReference
+                                ? L10n.t(lang, zh: "已打开 \(term.displayName)（剪贴板已保留 @路径）；请运行: \(cmd)", en: "Opened \(term.displayName) (@path kept on clipboard); run: \(cmd)")
+                                : L10n.t(lang, zh: "已打开 \(term.displayName)，请手动运行: \(cmd)", en: "Opened \(term.displayName); run manually: \(cmd)")
+                            self.notify(config, title: L10n.t(lang, zh: "已打开 \(term.displayName)", en: "Opened \(term.displayName)"), body: note)
+                        case .failed(let term, let reason):
+                            self.notify(config, title: L10n.t(lang, zh: "启动 \(term.displayName) 失败", en: "Failed to Launch \(term.displayName)"), body: reason)
+                        }
+                    }
+                }
+
+            case .shellHook:
+                runInBackground(queue: Self.fileOpsQueue) {
+                    let workingDir = self.resolveWorkingDirectory(for: request).path
+                    let process = Process()
+                    process.executableURL = URL(fileURLWithPath: "/bin/zsh")
+                    process.arguments = ["-lc", agent.commandOrApp]
+                    process.currentDirectoryURL = URL(fileURLWithPath: workingDir)
+                    var env = ProcessInfo.processInfo.environment
+                    env["FP_CURRENT_DIR"] = workingDir
+                    env["FP_SELECTED_PATHS"] = paths.joined(separator: "\n")
+                    env["FP_SELECTION_COUNT"] = "\(paths.count)"
+                    process.environment = env
+                    let errPipe = Pipe()
+                    process.standardOutput = FileHandle.nullDevice
+                    process.standardError = errPipe
+                    do {
+                        try process.run()
+                    } catch {
+                        return {
+                            self.notify(config, title: L10n.t(lang, zh: "执行 \(agentName) 失败", en: "\(agentName) Failed"), body: error.localizedDescription)
+                        }
+                    }
+                    let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+                    process.waitUntilExit()
+                    let status = process.terminationStatus
+                    let errText = (String(data: errData, encoding: .utf8) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    return {
+                        if status == 0 {
+                            self.notify(config, title: L10n.t(lang, zh: "已触发 \(agentName)", en: "Triggered \(agentName)"), body: workingDir)
+                        } else {
+                            let detail = errText.isEmpty ? "exit code \(status)" : String(errText.prefix(160))
+                            self.notify(config, title: L10n.t(lang, zh: "执行 \(agentName) 失败", en: "\(agentName) Failed"), body: detail)
+                        }
                     }
                 }
             }
@@ -193,162 +280,114 @@ public final class AgentDispatcher {
         return URL(fileURLWithPath: PathFormatter.cleanPath(request.targetDirectory))
     }
 
-    private func executeAgent(
+    private func executeDesktopAppAgent(
         _ agent: AgentProfile,
-        request: ActionRequest,
+        agentName: String,
         workingDir: String,
         paths: [String],
         config: AppConfig
     ) {
         let lang = config.language
-        let agentName = L10n.defaultAgentDisplayName(agent, language: lang)
         let referenceText = PathFormatter.aiReferences(paths, prefix: agent.referencePrefix)
 
-        switch agent.mode {
-        case .copyReference:
-            copyToClipboard(referenceText)
-            notify(config, title: L10n.t(lang, zh: "已拷贝给 \(agentName)", en: "Copied for \(agentName)"), body: referenceText)
+        guard let appURL = ExecutableResolver.resolveDesktopAppBundle(for: agent.commandOrApp) else {
+            notify(config, title: L10n.t(lang, zh: "未找到 \(agentName)", en: "\(agentName) Not Found"), body: L10n.t(lang, zh: "请检查 \(agent.commandOrApp) 是否已安装", en: "Please install \(agent.commandOrApp)"))
+            return
+        }
 
-        case .copyMarkdownContext:
-            runInBackground {
-                let md = PathFormatter.markdownContext(forPaths: paths)
-                return {
-                    self.copyToClipboard(md)
-                    self.notify(config, title: L10n.t(lang, zh: "已拷贝 Markdown 上下文", en: "Copied Markdown Context"), body: L10n.t(lang, zh: "可直接粘贴给 \(agentName)", en: "Ready to paste into \(agentName)"))
+        let pasteText = referenceText + " "
+        var expectedChangeCount = NSPasteboard.general.changeCount
+        if agent.alsoCopyReference || agent.autoPaste {
+            expectedChangeCount = copyToClipboard(pasteText)
+        }
+
+        if agent.autoPaste {
+            let openConfig = NSWorkspace.OpenConfiguration()
+            openConfig.activates = true
+            NSWorkspace.shared.openApplication(at: appURL, configuration: openConfig) { runningApp, _ in
+                guard let runningApp else {
+                    DispatchQueue.main.async {
+                        self.notify(
+                            config,
+                            title: L10n.t(lang, zh: "已拷贝 @路径", en: "Copied @Path"),
+                            body: L10n.t(lang, zh: "未能确认 \(agentName) 启动状态，请手动按 ⌘V 粘贴", en: "Could not confirm \(agentName) launch; press ⌘V manually")
+                        )
+                    }
+                    return
                 }
-            }
 
-        case .launchCLI:
-            if agent.alsoCopyReference {
-                copyToClipboard(referenceText)
-            }
-            let resolvedCmd = resolveCLICommand(agent.commandOrApp)
-            let outcome = TerminalLauncher.launch(terminal: config.defaultTerminal, inDirectory: workingDir, command: resolvedCmd)
-            switch outcome {
-            case .executedCommand, .openedDirectoryOnly:
-                let suffix = agent.alsoCopyReference ? L10n.t(lang, zh: "（@路径已放入剪贴板，按 ⌘V 即可引用）", en: " (@path copied, press ⌘V to paste)") : ""
-                notify(config, title: L10n.t(lang, zh: "正在启动 \(agentName)", en: "Launching \(agentName)"), body: "\(workingDir)\(suffix)")
-            case .openedNeedsManualCommand(let term, let cmd):
-                let note = agent.alsoCopyReference
-                    ? L10n.t(lang, zh: "已打开 \(term.displayName)（剪贴板已保留 @路径）；请运行: \(cmd)", en: "Opened \(term.displayName) (@path kept on clipboard); run: \(cmd)")
-                    : L10n.t(lang, zh: "已打开 \(term.displayName)，请手动运行: \(cmd)", en: "Opened \(term.displayName); run manually: \(cmd)")
-                notify(config, title: L10n.t(lang, zh: "已打开 \(term.displayName)", en: "Opened \(term.displayName)"), body: note)
-            case .failed(let term, let reason):
-                notify(config, title: L10n.t(lang, zh: "启动 \(term.displayName) 失败", en: "Failed to Launch \(term.displayName)"), body: reason)
-            }
+                let targetPID = runningApp.processIdentifier
+                func pollAndPaste(attempt: Int) {
+                    DispatchQueue.main.async {
+                        guard Self.isAccessibilityTrusted() else {
+                            Self.requestAccessibilityPermission()
+                            self.notify(
+                                config,
+                                title: L10n.t(lang, zh: "已拷贝 @路径并切到 \(agentName)", en: "Copied @Path & Switched to \(agentName)"),
+                                body: L10n.t(lang, zh: "按 ⌘V 粘贴；在「辅助功能」勾选 FinderAgent 后可自动粘贴", en: "Press ⌘V now; enable FinderAgent in Accessibility for auto-paste")
+                            )
+                            return
+                        }
 
-        case .openDesktopApp:
-            guard let appURL = ExecutableResolver.resolveAppBundle([agent.commandOrApp]) else {
-                notify(config, title: L10n.t(lang, zh: "未找到 \(agentName)", en: "\(agentName) Not Found"), body: L10n.t(lang, zh: "请检查 \(agent.commandOrApp) 是否已安装", en: "Please install \(agent.commandOrApp)"))
-                return
-            }
+                        if NSPasteboard.general.changeCount != expectedChangeCount {
+                            self.notify(
+                                config,
+                                title: L10n.t(lang, zh: "已取消自动粘贴", en: "Auto-Paste Cancelled"),
+                                body: L10n.t(lang, zh: "剪贴板内容已变化，已保留当前剪贴板", en: "Clipboard changed before paste; aborted safely")
+                            )
+                            return
+                        }
 
-            let pasteText = referenceText + " "
-            var expectedChangeCount = NSPasteboard.general.changeCount
-            if agent.alsoCopyReference || agent.autoPaste {
-                expectedChangeCount = copyToClipboard(pasteText)
-            }
+                        let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
+                        if frontPID == targetPID {
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+                                guard NSWorkspace.shared.frontmostApplication?.processIdentifier == targetPID,
+                                      NSPasteboard.general.changeCount == expectedChangeCount,
+                                      Self.isAccessibilityTrusted() else {
+                                    self.notify(
+                                        config,
+                                        title: L10n.t(lang, zh: "已拷贝 @路径", en: "Copied @Path"),
+                                        body: L10n.t(lang, zh: "前台窗口已切换，请切回 \(agentName) 后按 ⌘V", en: "Focus changed; switch to \(agentName) and press ⌘V")
+                                    )
+                                    return
+                                }
+                                Self.postCommandV()
+                                self.notify(
+                                    config,
+                                    title: L10n.t(lang, zh: "已引用到 \(agentName)", en: "Inserted into \(agentName)"),
+                                    body: referenceText
+                                )
+                            }
+                            return
+                        }
 
-            if agent.autoPaste {
-                let openConfig = NSWorkspace.OpenConfiguration()
-                openConfig.activates = true
-                NSWorkspace.shared.openApplication(at: appURL, configuration: openConfig) { runningApp, _ in
-                    guard let runningApp else {
-                        DispatchQueue.main.async {
+                        if attempt == 0 || attempt == 5 {
+                            runningApp.activate(options: [.activateAllWindows])
+                        }
+
+                        if attempt < 15 {
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.10) {
+                                pollAndPaste(attempt: attempt + 1)
+                            }
+                        } else {
                             self.notify(
                                 config,
                                 title: L10n.t(lang, zh: "已拷贝 @路径", en: "Copied @Path"),
-                                body: L10n.t(lang, zh: "未能确认 \(agentName) 启动状态，请手动按 ⌘V 粘贴", en: "Could not confirm \(agentName) launch; press ⌘V manually")
+                                body: L10n.t(lang, zh: "等待 \(agentName) 窗口激活超时，请手动按 ⌘V 粘贴", en: "Timed out waiting for \(agentName) focus; press ⌘V manually")
                             )
                         }
-                        return
-                    }
-
-                    let targetPID = runningApp.processIdentifier
-                    func pollAndPaste(attempt: Int) {
-                        DispatchQueue.main.async {
-                            guard Self.isAccessibilityTrusted() else {
-                                Self.requestAccessibilityPermission()
-                                self.notify(
-                                    config,
-                                    title: L10n.t(lang, zh: "已拷贝 @路径并切到 \(agentName)", en: "Copied @Path & Switched to \(agentName)"),
-                                    body: L10n.t(lang, zh: "按 ⌘V 粘贴；在「辅助功能」勾选 FinderAgent 后可自动粘贴", en: "Press ⌘V now; enable FinderAgent in Accessibility for auto-paste")
-                                )
-                                return
-                            }
-
-                            if NSPasteboard.general.changeCount != expectedChangeCount {
-                                self.notify(
-                                    config,
-                                    title: L10n.t(lang, zh: "已取消自动粘贴", en: "Auto-Paste Cancelled"),
-                                    body: L10n.t(lang, zh: "剪贴板内容已变化，已保留当前剪贴板", en: "Clipboard changed before paste; aborted safely")
-                                )
-                                return
-                            }
-
-                            let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
-                            if frontPID == targetPID {
-                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
-                                    guard NSWorkspace.shared.frontmostApplication?.processIdentifier == targetPID,
-                                          NSPasteboard.general.changeCount == expectedChangeCount,
-                                          Self.isAccessibilityTrusted() else {
-                                        self.notify(
-                                            config,
-                                            title: L10n.t(lang, zh: "已拷贝 @路径", en: "Copied @Path"),
-                                            body: L10n.t(lang, zh: "前台窗口已切换，请切回 \(agentName) 后按 ⌘V", en: "Focus changed; switch to \(agentName) and press ⌘V")
-                                        )
-                                        return
-                                    }
-                                    Self.postCommandV()
-                                    self.notify(
-                                        config,
-                                        title: L10n.t(lang, zh: "已引用到 \(agentName)", en: "Inserted into \(agentName)"),
-                                        body: referenceText
-                                    )
-                                }
-                                return
-                            }
-
-                            if attempt == 0 || attempt == 5 {
-                                runningApp.activate(options: [.activateAllWindows])
-                            }
-
-                            if attempt < 15 {
-                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.10) {
-                                    pollAndPaste(attempt: attempt + 1)
-                                }
-                            } else {
-                                self.notify(
-                                    config,
-                                    title: L10n.t(lang, zh: "已拷贝 @路径", en: "Copied @Path"),
-                                    body: L10n.t(lang, zh: "等待 \(agentName) 窗口激活超时，请手动按 ⌘V 粘贴", en: "Timed out waiting for \(agentName) focus; press ⌘V manually")
-                                )
-                            }
-                        }
-                    }
-
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-                        pollAndPaste(attempt: 0)
                     }
                 }
-            } else {
-                let targetURLs = paths.map { URL(fileURLWithPath: $0) }
-                NSWorkspace.shared.open(targetURLs, withApplicationAt: appURL, configuration: NSWorkspace.OpenConfiguration())
-                let suffix = agent.alsoCopyReference ? L10n.t(lang, zh: "（@路径已拷贝到剪贴板）", en: " (@path copied)") : ""
-                notify(config, title: L10n.t(lang, zh: "已发送到 \(agentName)", en: "Sent to \(agentName)"), body: "\(PathFormatter.fileName(paths.first ?? workingDir))\(suffix)")
-            }
 
-        case .shellHook:
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: "/bin/zsh")
-            process.arguments = ["-lc", agent.commandOrApp]
-            var env = ProcessInfo.processInfo.environment
-            env["FP_CURRENT_DIR"] = workingDir
-            env["FP_SELECTED_PATHS"] = paths.joined(separator: "\n")
-            env["FP_SELECTION_COUNT"] = "\(paths.count)"
-            process.environment = env
-            try? process.run()
-            notify(config, title: L10n.t(lang, zh: "已触发 \(agentName)", en: "Triggered \(agentName)"), body: workingDir)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                    pollAndPaste(attempt: 0)
+                }
+            }
+        } else {
+            let targetURLs = paths.map { URL(fileURLWithPath: $0) }
+            NSWorkspace.shared.open(targetURLs, withApplicationAt: appURL, configuration: NSWorkspace.OpenConfiguration())
+            let suffix = agent.alsoCopyReference ? L10n.t(lang, zh: "（@路径已拷贝到剪贴板）", en: " (@path copied)") : ""
+            notify(config, title: L10n.t(lang, zh: "已发送到 \(agentName)", en: "Sent to \(agentName)"), body: "\(PathFormatter.fileName(paths.first ?? workingDir))\(suffix)")
         }
     }
 
@@ -549,17 +588,6 @@ public final class AgentDispatcher {
     }
 
     private func notify(_ config: AppConfig, title: String, body: String) {
-        guard config.showNotifications else { return }
-        let safeTitle = title
-            .replacingOccurrences(of: "\\", with: "\\\\")
-            .replacingOccurrences(of: "\"", with: "\\\"")
-        let safeBody = body
-            .replacingOccurrences(of: "\n", with: " ")
-            .replacingOccurrences(of: "\\", with: "\\\\")
-            .replacingOccurrences(of: "\"", with: "\\\"")
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-        process.arguments = ["-e", "display notification \"\(safeBody)\" with title \"\(safeTitle)\""]
-        try? process.run()
+        SystemNotifier.notify(enabled: config.showNotifications, title: title, body: body)
     }
 }

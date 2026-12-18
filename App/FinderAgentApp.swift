@@ -4,23 +4,53 @@ import SwiftUI
 
 final class FinderAgentAppDelegate: NSObject, NSApplicationDelegate {
     weak var appState: AppState?
+    var openSettingsHandler: (() -> Void)?
+    private let fallbackConfigStore = ConfigStore()
     private let fallbackDispatcher = AgentDispatcher()
 
     func application(_ application: NSApplication, open urls: [URL]) {
         for url in urls {
-            guard let request = ActionRequest.from(url: url) else { continue }
-            if request.kind == .openSettings {
-                NSApp.activate(ignoringOtherApps: true)
-                NotificationCenter.default.post(name: Notification.Name("com.finderagent.openSettingsWindow"), object: nil)
-                continue
-            }
             Task { @MainActor in
-                if let state = appState {
-                    state.dispatcher.dispatch(request)
+                let expectedToken: String
+                if let state = self.appState {
+                    expectedToken = state.config.ipcToken
                 } else {
-                    fallbackDispatcher.dispatch(request)
+                    expectedToken = self.fallbackConfigStore.load().ipcToken
+                }
+
+                guard let request = ActionRequest.from(
+                    url: url,
+                    expectedToken: expectedToken.isEmpty ? nil : expectedToken,
+                    requestsDirectory: ConfigStore.finderSyncRequestsDirectory()
+                ) else {
+                    return
+                }
+
+                if request.kind == .openSettings {
+                    self.bringSettingsWindowToFront()
+                    return
+                }
+
+                if let state = self.appState {
+                    state.dispatcher.dispatch(request, configOverride: state.config)
+                } else {
+                    self.fallbackDispatcher.dispatch(request)
                 }
             }
+        }
+    }
+
+    @MainActor
+    func bringSettingsWindowToFront() {
+        NSApp.activate(ignoringOtherApps: true)
+        if let existing = NSApp.windows.first(where: {
+            $0.identifier?.rawValue == "settings" || $0.title == "FinderAgent Settings"
+        }) {
+            existing.makeKeyAndOrderFront(nil)
+        } else if let handler = openSettingsHandler {
+            handler()
+        } else {
+            NotificationCenter.default.post(name: Notification.Name("com.finderagent.openSettingsWindow"), object: nil)
         }
     }
 }
@@ -36,6 +66,7 @@ struct FinderAgentApp: App {
             MainSettingsView(state: state)
                 .onAppear {
                     delegate.appState = state
+                    delegate.openSettingsHandler = { openWindow(id: "settings") }
                     state.refreshDiagnostics()
                 }
                 .onReceive(NotificationCenter.default.publisher(for: Notification.Name("com.finderagent.openSettingsWindow"))) { _ in
@@ -45,11 +76,12 @@ struct FinderAgentApp: App {
         }
         .defaultSize(width: 680, height: 500)
 
-        MenuBarExtra("FinderAgent", systemImage: "sparkles") {
+        MenuBarExtra {
             let lang = state.config.language
             if case .available(let release) = state.updateStatus {
                 Button(L10n.t(lang, zh: "发现新版本 \(release.tagName) — 立即更新", en: "Update to \(release.tagName)...")) {
                     delegate.appState = state
+                    delegate.openSettingsHandler = { openWindow(id: "settings") }
                     openWindow(id: "settings")
                     NSApp.activate(ignoringOtherApps: true)
                     state.installAvailableUpdate()
@@ -58,11 +90,13 @@ struct FinderAgentApp: App {
             }
             Button(L10n.t(lang, zh: "打开设置...", en: "Open Settings...")) {
                 delegate.appState = state
+                delegate.openSettingsHandler = { openWindow(id: "settings") }
                 openWindow(id: "settings")
                 NSApp.activate(ignoringOtherApps: true)
             }
             Button(L10n.t(lang, zh: "检查更新...", en: "Check for Updates...")) {
                 delegate.appState = state
+                delegate.openSettingsHandler = { openWindow(id: "settings") }
                 openWindow(id: "settings")
                 NSApp.activate(ignoringOtherApps: true)
                 state.checkForUpdates(userInitiated: true)
@@ -84,6 +118,12 @@ struct FinderAgentApp: App {
             Button(L10n.t(lang, zh: "退出 FinderAgent", en: "Quit FinderAgent")) {
                 NSApp.terminate(nil)
             }
+        } label: {
+            Label("FinderAgent", systemImage: "sparkles")
+                .onAppear {
+                    delegate.appState = state
+                    delegate.openSettingsHandler = { openWindow(id: "settings") }
+                }
         }
     }
 }

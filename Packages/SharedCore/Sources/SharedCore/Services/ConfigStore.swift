@@ -44,7 +44,18 @@ public final class ConfigStore {
     public let primaryConfigURL: URL
     public let backupConfigURL: URL
     public let templatesDirectory: URL
+    public let requestsDirectory: URL
     public let mirrorConfigURL: URL?
+
+    public static func finderSyncRequestsDirectory() -> URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Containers/\(Self.finderSyncContainerID)/Data/Library/Application Support/FinderAgent/Requests", isDirectory: true)
+    }
+
+    public static func generateIPCToken() -> String {
+        UUID().uuidString.replacingOccurrences(of: "-", with: "")
+            + UUID().uuidString.replacingOccurrences(of: "-", with: "")
+    }
 
     public init(
         primaryDirectory: URL? = nil,
@@ -58,6 +69,7 @@ public final class ConfigStore {
         self.primaryConfigURL = appSupport.appendingPathComponent("config.json")
         self.backupConfigURL = appSupport.appendingPathComponent("config.json.bak")
         self.templatesDirectory = appSupport.appendingPathComponent("Templates", isDirectory: true)
+        self.requestsDirectory = appSupport.appendingPathComponent("Requests", isDirectory: true)
 
         if let explicitMirror = mirrorConfigURL {
             self.mirrorConfigURL = explicitMirror
@@ -145,12 +157,16 @@ public final class ConfigStore {
         let scanned = scanCustomTemplateNames()
         var mutable = config
         mutable.customTemplateNames = scanned
+        if mutable.ipcToken.isEmpty {
+            mutable.ipcToken = Self.generateIPCToken()
+        }
 
         // Maintain a verified backup of the previous config before overwriting
         if fm.fileExists(atPath: primaryConfigURL.path),
            let existingData = try? Data(contentsOf: primaryConfigURL),
            (try? JSONDecoder().decode(AppConfig.self, from: existingData)) != nil {
             try? existingData.write(to: backupConfigURL, options: .atomic)
+            try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: backupConfigURL.path)
         }
 
         let encoder = JSONEncoder()
@@ -158,6 +174,7 @@ public final class ConfigStore {
         let data = try encoder.encode(mutable)
 
         try data.write(to: primaryConfigURL, options: .atomic)
+        try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: primaryConfigURL.path)
 
         var syncedMirror = true
         var mirrorError: String? = nil
@@ -166,6 +183,7 @@ public final class ConfigStore {
                 let mirrorDir = mirrorURL.deletingLastPathComponent()
                 try fm.createDirectory(at: mirrorDir, withIntermediateDirectories: true)
                 try data.write(to: mirrorURL, options: .atomic)
+                try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: mirrorURL.path)
             } catch {
                 syncedMirror = false
                 mirrorError = error.localizedDescription

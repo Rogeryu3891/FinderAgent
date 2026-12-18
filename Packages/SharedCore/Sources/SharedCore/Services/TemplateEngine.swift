@@ -2,9 +2,10 @@ import AppKit
 import Darwin
 import Foundation
 
-public enum TemplateError: LocalizedError {
+public enum TemplateError: LocalizedError, Equatable {
     case emptyClipboard
     case templateNotFound(String)
+    case invalidTemplateName(String)
     case directoryUnavailable(String)
     case writeFailed(String)
 
@@ -14,6 +15,8 @@ public enum TemplateError: LocalizedError {
             return "Clipboard does not contain text or image data."
         case .templateNotFound(let name):
             return "Template '\(name)' was not found."
+        case .invalidTemplateName(let name):
+            return "Invalid template name: '\(name)'."
         case .directoryUnavailable(let path):
             return "Target directory is unavailable: \(path)"
         case .writeFailed(let detail):
@@ -93,14 +96,31 @@ public enum TemplateEngine {
         throw TemplateError.writeFailed("Exceeded 1000 collision attempts in \(directory.path)")
     }
 
-    public static func renderVariables(in text: String, fileName: String, now: Date = Date()) -> String {
-        let dateFormatter = DateFormatter()
-        dateFormatter.locale = Locale(identifier: "en_US_POSIX")
-        dateFormatter.dateFormat = "yyyy-MM-dd"
-        let dateStr = dateFormatter.string(from: now)
+    private static let formatterLock = NSLock()
+    private static let dateFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "yyyy-MM-dd"
+        return f
+    }()
+    private static let dateTimeFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        return f
+    }()
+    private static let stampFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "yyyyMMdd-HHmmss"
+        return f
+    }()
 
-        dateFormatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
-        let dateTimeStr = dateFormatter.string(from: now)
+    public static func renderVariables(in text: String, fileName: String, now: Date = Date()) -> String {
+        formatterLock.lock()
+        let dateStr = dateFormatter.string(from: now)
+        let dateTimeStr = dateTimeFormatter.string(from: now)
+        formatterLock.unlock()
 
         return text
             .replacingOccurrences(of: "{{date}}", with: dateStr)
@@ -150,14 +170,27 @@ public enum TemplateEngine {
         templatesDirectory: URL,
         in targetDirectory: URL
     ) throws -> URL {
+        let trimmed = templateName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              trimmed != ".",
+              trimmed != "..",
+              !trimmed.contains("/"),
+              !trimmed.contains("\\") else {
+            throw TemplateError.invalidTemplateName(templateName)
+        }
+
         let fm = FileManager.default
-        let sourceURL = templatesDirectory.appendingPathComponent(templateName)
+        let baseDir = templatesDirectory.standardizedFileURL
+        let sourceURL = baseDir.appendingPathComponent(trimmed).standardizedFileURL
+        guard sourceURL.deletingLastPathComponent() == baseDir else {
+            throw TemplateError.invalidTemplateName(templateName)
+        }
         guard fm.fileExists(atPath: sourceURL.path) else {
-            throw TemplateError.templateNotFound(templateName)
+            throw TemplateError.templateNotFound(trimmed)
         }
 
         let rawData = try Data(contentsOf: sourceURL)
-        return try createExclusive(in: targetDirectory, preferredFileName: templateName) { fileName in
+        return try createExclusive(in: targetDirectory, preferredFileName: trimmed) { fileName in
             if let text = String(data: rawData, encoding: .utf8), text.contains("{{") {
                 let rendered = renderVariables(in: text, fileName: fileName)
                 if let renderedData = rendered.data(using: .utf8) {
@@ -189,10 +222,9 @@ public enum TemplateEngine {
         in directory: URL,
         now: Date = Date()
     ) throws -> URL {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.dateFormat = "yyyyMMdd-HHmmss"
-        let stamp = formatter.string(from: now)
+        formatterLock.lock()
+        let stamp = stampFormatter.string(from: now)
+        formatterLock.unlock()
 
         switch payload {
         case .png(let data):

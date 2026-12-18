@@ -28,18 +28,47 @@ public enum TerminalLauncher {
             .replacingOccurrences(of: "\"", with: "\\\"")
     }
 
-    private static func runAppleScript(_ source: String) -> String? {
+    private static func runAppleScript(_ source: String, timeoutSeconds: TimeInterval = 8) -> String? {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
         process.arguments = ["-e", source]
+        process.standardOutput = FileHandle.nullDevice
         let errPipe = Pipe()
         process.standardError = errPipe
+
+        let done = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in
+            done.signal()
+        }
+
         do {
             try process.run()
-            return nil
         } catch {
+            try? errPipe.fileHandleForReading.close()
             return error.localizedDescription
         }
+
+        var errData = Data()
+        let readGroup = DispatchGroup()
+        readGroup.enter()
+        DispatchQueue.global(qos: .utility).async {
+            errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+            readGroup.leave()
+        }
+
+        if done.wait(timeout: .now() + timeoutSeconds) == .timedOut {
+            process.terminate()
+            _ = done.wait(timeout: .now() + 1)
+            readGroup.wait()
+            return "AppleScript timed out after \(Int(timeoutSeconds))s."
+        }
+        readGroup.wait()
+
+        if process.terminationStatus != 0 {
+            let errText = (String(data: errData, encoding: .utf8) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            return errText.isEmpty ? "osascript exited with status \(process.terminationStatus)" : errText
+        }
+        return nil
     }
 
     public static func launch(

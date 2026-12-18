@@ -121,6 +121,32 @@ public enum ExecutableResolver {
         resolveAppBundle(editor.appNames, bundleIdentifiers: editor.bundleIdentifiers) != nil
     }
 
+    public static func desktopAppBundleIdentifiers(for appName: String) -> [String] {
+        let normalized = appName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch normalized {
+        case "antigravity", "antigravity.app":
+            return ["com.google.antigravity", "com.google.antigravity.app", "com.antigravity.app"]
+        case "claude", "claude.app":
+            return ["com.anthropic.claudefordesktop"]
+        case "chatgpt", "chatgpt.app":
+            return ["com.openai.chat"]
+        case "cursor", "cursor.app":
+            return ["com.todesktop.230313mzl4w4u92"]
+        case "visual studio code", "visual studio code.app", "vscode":
+            return ["com.microsoft.VSCode"]
+        case "zed", "zed.app":
+            return ["dev.zed.Zed"]
+        default:
+            return []
+        }
+    }
+
+    public static func resolveDesktopAppBundle(for appName: String) -> URL? {
+        let trimmed = appName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        return resolveAppBundle([trimmed], bundleIdentifiers: desktopAppBundleIdentifiers(for: trimmed))
+    }
+
     public static func isAgentAvailable(_ agent: AgentProfile) -> Bool {
         switch agent.mode {
         case .copyReference, .copyMarkdownContext, .shellHook:
@@ -128,7 +154,7 @@ public enum ExecutableResolver {
         case .launchCLI:
             return resolveExecutable(agent.commandOrApp) != nil
         case .openDesktopApp:
-            return resolveAppBundle([agent.commandOrApp]) != nil
+            return resolveDesktopAppBundle(for: agent.commandOrApp) != nil
         }
     }
 

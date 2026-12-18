@@ -157,6 +157,18 @@ public enum UpdateService {
         return repo.range(of: pattern, options: .regularExpression) != nil
     }
 
+    public static func isAllowedDownloadHost(_ url: URL) -> Bool {
+        guard url.scheme?.lowercased() == "https",
+              let host = url.host?.lowercased(),
+              !host.isEmpty else {
+            return false
+        }
+        if host == "github.com" || host == "api.github.com" {
+            return true
+        }
+        return host.hasSuffix(".githubusercontent.com")
+    }
+
     public static func checkLatestRelease(
         repo: String,
         currentVersion: String
@@ -236,10 +248,10 @@ public enum UpdateService {
         currentBundleURL: URL = Bundle.main.bundleURL,
         onStage: @escaping @Sendable (String) -> Void
     ) async throws {
-        guard let dmgURL = release.dmgURL, dmgURL.scheme?.lowercased() == "https" else {
+        guard let dmgURL = release.dmgURL, isAllowedDownloadHost(dmgURL) else {
             throw UpdateError.missingDMGAsset
         }
-        guard let shaURL = release.sha256URL, shaURL.scheme?.lowercased() == "https" else {
+        guard let shaURL = release.sha256URL, isAllowedDownloadHost(shaURL) else {
             throw UpdateError.missingSHA256Asset
         }
 
@@ -347,8 +359,23 @@ public enum UpdateService {
         LOG_FILE="$5"
 
         mkdir -p "$(dirname "$LOG_FILE")"
+        if [[ -f "$LOG_FILE" ]]; then
+          LOG_SIZE=$(stat -f%z "$LOG_FILE" 2>/dev/null || echo 0)
+          if (( LOG_SIZE > 524288 )); then
+            tail -n 500 "$LOG_FILE" > "${LOG_FILE}.tmp" && mv "${LOG_FILE}.tmp" "$LOG_FILE"
+          fi
+        fi
         exec >> "$LOG_FILE" 2>&1
         echo "=== FinderAgent update started at $(date) ==="
+
+        find_target_pids() {
+          local target_bin="$1"
+          ps -ax -o pid=,comm= | awk -v target="$target_bin" '{
+            pid=$1
+            sub(/^[[:space:]]*[0-9]+[[:space:]]+/, "")
+            if ($0 == target) print pid
+          }'
+        }
 
         cleanup() {
           rm -rf "$STAGE_DIR"
@@ -388,11 +415,12 @@ public enum UpdateService {
         /usr/bin/pluginkit -e use -i com.finderagent.app.FinderSync || true
         /usr/bin/open "$DEST_APP"
 
+        TARGET_BIN="$DEST_APP/Contents/MacOS/FinderAgent"
         HEALTHY=0
         for _ in {1..30}; do
-          if pgrep -f "$DEST_APP/Contents/MacOS/FinderAgent" >/dev/null 2>&1; then
+          if [[ -n "$(find_target_pids "$TARGET_BIN")" ]]; then
             sleep 0.5
-            if pgrep -f "$DEST_APP/Contents/MacOS/FinderAgent" >/dev/null 2>&1; then
+            if [[ -n "$(find_target_pids "$TARGET_BIN")" ]]; then
               HEALTHY=1
               break
             fi
@@ -405,7 +433,9 @@ public enum UpdateService {
           echo "UPDATE_SUCCESS at $(date)"
         else
           echo "ROLLBACK_TRIGGERED at $(date): new app failed health check"
-          pkill -f "$DEST_APP/Contents/MacOS/FinderAgent" 2>/dev/null || true
+          for pid in $(find_target_pids "$TARGET_BIN"); do
+            kill "$pid" 2>/dev/null || true
+          done
           pkill -x FinderAgentSync 2>/dev/null || true
           rm -rf "$DEST_APP"
           if [[ -e "$BAK" ]]; then
@@ -445,12 +475,33 @@ public enum UpdateService {
         p.standardError = errPipe
         do {
             try p.run()
-            p.waitUntilExit()
         } catch {
+            try? outPipe.fileHandleForReading.close()
+            try? errPipe.fileHandleForReading.close()
             return (-1, "", error.localizedDescription)
         }
-        let out = String(data: outPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-        let err = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+
+        // Drain stdout and stderr concurrently before waitUntilExit() to prevent
+        // 64 KB pipe buffer deadlocks on verbose output.
+        var outData = Data()
+        var errData = Data()
+        let group = DispatchGroup()
+        group.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+            group.leave()
+        }
+        group.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+            group.leave()
+        }
+
+        p.waitUntilExit()
+        group.wait()
+
+        let out = String(data: outData, encoding: .utf8) ?? ""
+        let err = String(data: errData, encoding: .utf8) ?? ""
         return (p.terminationStatus, out, err)
     }
 }

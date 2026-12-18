@@ -316,6 +316,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
     public var installedTerminals: [TerminalKind]
     public var installedEditors: [EditorKind]
     public var availableAgentIDs: [String]
+    public var ipcToken: String
 
     public init(
         version: Int = 1,
@@ -335,7 +336,8 @@ public struct AppConfig: Codable, Equatable, Sendable {
         githubRepo: String = "Rogeryu3891/FinderAgent",
         installedTerminals: [TerminalKind] = [.iTerm2, .rex, .appleTerminal],
         installedEditors: [EditorKind] = [.vscode, .antigravityIDE, .cursor, .zed],
-        availableAgentIDs: [String] = []
+        availableAgentIDs: [String] = [],
+        ipcToken: String = ""
     ) {
         self.version = version
         self.language = language
@@ -355,6 +357,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
         self.installedTerminals = installedTerminals
         self.installedEditors = installedEditors
         self.availableAgentIDs = availableAgentIDs
+        self.ipcToken = ipcToken
     }
 
     public init(from decoder: Decoder) throws {
@@ -377,6 +380,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
         installedTerminals = c.decodeLossyArray(TerminalKind.self, forKey: .installedTerminals) ?? [.iTerm2, .rex, .appleTerminal]
         installedEditors = c.decodeLossyArray(EditorKind.self, forKey: .installedEditors) ?? [.vscode, .antigravityIDE, .cursor, .zed]
         availableAgentIDs = (try? c.decodeIfPresent([String].self, forKey: .availableAgentIDs)) ?? []
+        ipcToken = (try? c.decodeIfPresent(String.self, forKey: .ipcToken)) ?? ""
     }
 
     public static let defaultAgents: [AgentProfile] = [
@@ -533,23 +537,70 @@ public struct ActionRequest: Codable, Equatable, Sendable {
         selectedPaths.isEmpty ? [targetDirectory] : selectedPaths
     }
 
-    public func toURL() -> URL? {
+    public static let inlineURLLimitBytes = 3072
+
+    public func toURL(ipcToken: String? = nil, requestsDirectory: URL? = nil) -> URL? {
         guard let data = try? JSONEncoder().encode(self) else { return nil }
-        let encoded = data.base64EncodedString()
-            .replacingOccurrences(of: "+", with: "-")
-            .replacingOccurrences(of: "/", with: "_")
-            .replacingOccurrences(of: "=", with: "")
         var components = URLComponents()
         components.scheme = "finderagent"
         components.host = "action"
-        components.queryItems = [URLQueryItem(name: "data", value: encoded)]
+
+        var items: [URLQueryItem] = []
+        if data.count > Self.inlineURLLimitBytes, let dir = requestsDirectory {
+            let fm = FileManager.default
+            try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            let reqID = UUID().uuidString.replacingOccurrences(of: "-", with: "")
+            let fileURL = dir.appendingPathComponent("req-\(reqID).json")
+            if (try? data.write(to: fileURL, options: .atomic)) != nil {
+                try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fileURL.path)
+                items.append(URLQueryItem(name: "req", value: reqID))
+            } else {
+                let encoded = Self.base64URLEncode(data)
+                items.append(URLQueryItem(name: "data", value: encoded))
+            }
+        } else {
+            let encoded = Self.base64URLEncode(data)
+            items.append(URLQueryItem(name: "data", value: encoded))
+        }
+
+        if let token = ipcToken, !token.isEmpty {
+            items.append(URLQueryItem(name: "token", value: token))
+        }
+        components.queryItems = items
         return components.url
     }
 
-    public static func from(url: URL) -> ActionRequest? {
+    public static func from(
+        url: URL,
+        expectedToken: String? = nil,
+        requestsDirectory: URL? = nil
+    ) -> ActionRequest? {
         guard url.scheme == "finderagent",
               let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
-              let raw = components.queryItems?.first(where: { $0.name == "data" })?.value else {
+              let queryItems = components.queryItems else {
+            return nil
+        }
+
+        if let expected = expectedToken, !expected.isEmpty {
+            let provided = queryItems.first(where: { $0.name == "token" })?.value
+            guard provided == expected else { return nil }
+        }
+
+        if let reqID = queryItems.first(where: { $0.name == "req" })?.value {
+            guard !reqID.isEmpty,
+                  reqID.range(of: #"^[A-Za-z0-9-]+$"#, options: .regularExpression) != nil,
+                  let dir = requestsDirectory else {
+                return nil
+            }
+            let fileURL = dir.appendingPathComponent("req-\(reqID).json")
+            guard let data = try? Data(contentsOf: fileURL) else {
+                return nil
+            }
+            try? FileManager.default.removeItem(at: fileURL)
+            return try? JSONDecoder().decode(ActionRequest.self, from: data)
+        }
+
+        guard let raw = queryItems.first(where: { $0.name == "data" })?.value else {
             return nil
         }
         var b64 = raw
@@ -561,5 +612,12 @@ public struct ActionRequest: Codable, Equatable, Sendable {
         }
         guard let data = Data(base64Encoded: b64) else { return nil }
         return try? JSONDecoder().decode(ActionRequest.self, from: data)
+    }
+
+    private static func base64URLEncode(_ data: Data) -> String {
+        data.base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
     }
 }

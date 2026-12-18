@@ -40,7 +40,7 @@ final class AppState: ObservableObject {
     private var templateRescanWork: DispatchWorkItem?
 
     init() {
-        self.currentAppVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.22"
+        self.currentAppVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.23"
         self.dispatcher = AgentDispatcher(configStore: configStore)
         self.configStore.ensureDirectories()
 
@@ -51,12 +51,19 @@ final class AppState: ObservableObject {
             self.configLoadedCleanly = true
             initial.defaultTerminal = ExecutableResolver.detectBestTerminal()
             initial.defaultEditor = ExecutableResolver.detectBestEditor()
+            if initial.ipcToken.isEmpty {
+                initial.ipcToken = ConfigStore.generateIPCToken()
+            }
             self.config = initial
             persistConfig()
         case .loaded:
             self.configLoadedCleanly = true
+            let needsToken = initial.ipcToken.isEmpty
+            if needsToken {
+                initial.ipcToken = ConfigStore.generateIPCToken()
+            }
             self.config = initial
-            if !configStore.isMirrorInSync() {
+            if needsToken || !configStore.isMirrorInSync() {
                 persistConfig()
             } else {
                 self.isMirrorSynced = true
@@ -201,18 +208,7 @@ final class AppState: ObservableObject {
     }
 
     private func sendSystemNotification(title: String, body: String) {
-        guard config.showNotifications else { return }
-        let safeTitle = title
-            .replacingOccurrences(of: "\\", with: "\\\\")
-            .replacingOccurrences(of: "\"", with: "\\\"")
-        let safeBody = body
-            .replacingOccurrences(of: "\n", with: " ")
-            .replacingOccurrences(of: "\\", with: "\\\\")
-            .replacingOccurrences(of: "\"", with: "\\\"")
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-        process.arguments = ["-e", "display notification \"\(safeBody)\" with title \"\(safeTitle)\""]
-        try? process.run()
+        SystemNotifier.notify(enabled: config.showNotifications, title: title, body: body)
     }
 
     func toggleLanguage() {
@@ -312,20 +308,28 @@ final class AppState: ObservableObject {
     }
 
     private func startTemplatesWatcher() {
+        templateWatcher?.cancel()
+        templateWatcher = nil
+
         configStore.ensureDirectories()
         let fd = Darwin.open(configStore.templatesDirectory.path, O_EVTONLY)
         guard fd >= 0 else { return }
 
         let source = DispatchSource.makeFileSystemObjectSource(
             fileDescriptor: fd,
-            eventMask: .write,
+            eventMask: [.write, .delete, .rename, .revoke],
             queue: DispatchQueue.global(qos: .utility)
         )
         let stateRef = self
         source.setEventHandler {
+            let flags = source.data
+            let needsRebind = flags.contains(.delete) || flags.contains(.rename) || flags.contains(.revoke)
             DispatchQueue.main.async {
                 stateRef.templateRescanWork?.cancel()
                 let work = DispatchWorkItem {
+                    if needsRebind {
+                        stateRef.startTemplatesWatcher()
+                    }
                     let latest = stateRef.configStore.scanCustomTemplateNames()
                     if latest != stateRef.config.customTemplateNames {
                         stateRef.config.customTemplateNames = latest

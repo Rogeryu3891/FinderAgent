@@ -306,4 +306,67 @@ struct SharedCoreTests {
         let roundTrip = try JSONDecoder().decode(ExtensionDiagnosticsSnapshot.self, from: encoded)
         #expect(roundTrip == snap)
     }
+
+    @Test("ActionRequest enforces IPC token and spills large selections to file-backed IPC")
+    func ipcTokenAndFileBackedLargeSelection() throws {
+        let reqDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("FinderAgentReqTests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: reqDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: reqDir) }
+
+        let manyPaths = (0..<120).map { "/Volumes/SSD/FN_share/very/long/directory/path/project/file_\($0).swift" }
+        let req = ActionRequest(
+            kind: .copyMarkdownContext,
+            targetDirectory: "/Volumes/SSD/FN_share",
+            selectedPaths: manyPaths,
+            argument: nil
+        )
+        let token = ConfigStore.generateIPCToken()
+        let url = try #require(req.toURL(ipcToken: token, requestsDirectory: reqDir))
+        #expect(url.absoluteString.contains("req="))
+        #expect(url.absoluteString.count < 256)
+
+        // Wrong token must be rejected without consuming the request file
+        #expect(ActionRequest.from(url: url, expectedToken: "wrong-token", requestsDirectory: reqDir) == nil)
+
+        // Correct token decodes full payload and cleans up the temp file
+        let decoded = ActionRequest.from(url: url, expectedToken: token, requestsDirectory: reqDir)
+        #expect(decoded == req)
+        let remaining = (try? FileManager.default.contentsOfDirectory(atPath: reqDir.path)) ?? []
+        #expect(remaining.isEmpty)
+    }
+
+    @Test("TemplateEngine blocks path traversal in custom template names")
+    func customTemplatePathTraversalBlocked() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("FinderAgentTplSec-\(UUID().uuidString)", isDirectory: true)
+        let tplDir = root.appendingPathComponent("Templates", isDirectory: true)
+        let targetDir = root.appendingPathComponent("Target", isDirectory: true)
+        try FileManager.default.createDirectory(at: tplDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: targetDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        for bad in ["../secret.txt", "sub/file.txt", "..", ".", ""] {
+            #expect(throws: TemplateError.invalidTemplateName(bad)) {
+                _ = try TemplateEngine.createFromCustomTemplate(
+                    templateName: bad,
+                    templatesDirectory: tplDir,
+                    in: targetDir
+                )
+            }
+        }
+    }
+
+    @Test("UpdateService validates GitHub HTTPS download hosts and ExecutableResolver maps AI desktop bundle IDs")
+    func updateHostAllowlistAndDesktopAppBundleIDs() {
+        #expect(UpdateService.isAllowedDownloadHost(URL(string: "https://github.com/Rogeryu3891/FinderAgent/releases/download/v0.23/a.dmg")!))
+        #expect(UpdateService.isAllowedDownloadHost(URL(string: "https://objects.githubusercontent.com/github-production-release-asset/foo")!))
+        #expect(!UpdateService.isAllowedDownloadHost(URL(string: "http://github.com/Rogeryu3891/FinderAgent/a.dmg")!))
+        #expect(!UpdateService.isAllowedDownloadHost(URL(string: "https://evil-github.com/a.dmg")!))
+        #expect(!UpdateService.isAllowedDownloadHost(URL(string: "https://example.com/a.dmg")!))
+
+        #expect(ExecutableResolver.desktopAppBundleIdentifiers(for: "Claude.app").contains("com.anthropic.claudefordesktop"))
+        #expect(ExecutableResolver.desktopAppBundleIdentifiers(for: "ChatGPT.app").contains("com.openai.chat"))
+        #expect(!ExecutableResolver.desktopAppBundleIdentifiers(for: "Antigravity.app").isEmpty)
+    }
 }

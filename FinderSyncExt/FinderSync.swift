@@ -26,6 +26,11 @@ final class ExtensionState: @unchecked Sendable {
     private var cachedConfig: AppConfig = .default
     private var cachedConfigMTime: Date?
     private var hasLoadedConfig = false
+    private var lastStatCheck: Date = .distantPast
+    private let statThrottleInterval: TimeInterval = 3.0
+    private static let isoFormatter = ISO8601DateFormatter()
+
+    var requestsDirectory: URL { configStore.requestsDirectory }
 
     // Stable tag table: one tag per distinct (kind, argument) pair for the whole
     // process lifetime. Bounded by the number of distinct actions, never reset,
@@ -46,11 +51,21 @@ final class ExtensionState: @unchecked Sendable {
     // MARK: Config (cached; reloaded only when config.json mtime changes)
 
     func config() -> AppConfig {
+        let now = Date()
+        lock.lock()
+        if hasLoadedConfig && now.timeIntervalSince(lastStatCheck) < statThrottleInterval {
+            let cached = cachedConfig
+            lock.unlock()
+            return cached
+        }
+        lock.unlock()
+
         let url = configStore.primaryConfigURL
         let mtime = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date
 
         lock.lock()
         defer { lock.unlock() }
+        lastStatCheck = now
         if !hasLoadedConfig || mtime != cachedConfigMTime {
             cachedConfig = configStore.load()
             cachedConfigMTime = mtime
@@ -63,6 +78,7 @@ final class ExtensionState: @unchecked Sendable {
     func invalidateConfig() {
         lock.lock()
         hasLoadedConfig = false
+        lastStatCheck = .distantPast
         lock.unlock()
     }
 
@@ -126,10 +142,9 @@ final class ExtensionState: @unchecked Sendable {
         lock.unlock()
 
         volumeQueue.async {
-            let formatter = ISO8601DateFormatter()
             let snapshot = ExtensionDiagnosticsSnapshot(
                 lastMenuBuildMs: (elapsedMs * 100).rounded() / 100,
-                lastMenuTimestamp: formatter.string(from: now),
+                lastMenuTimestamp: Self.isoFormatter.string(from: now),
                 monitoredRootsCount: rootsCount
             )
             let url = dir.appendingPathComponent("diagnostics.json")
@@ -505,13 +520,14 @@ class FinderSync: FIFinderSync {
     }
 
     private func dispatchToHost(kind: ActionKind, argument: String?, context: (directory: String, selected: [String])) {
+        let cfg = state.config()
         let request = ActionRequest(
             kind: kind,
             targetDirectory: context.directory,
             selectedPaths: context.selected,
             argument: argument
         )
-        guard let url = request.toURL() else {
+        guard let url = request.toURL(ipcToken: cfg.ipcToken, requestsDirectory: state.requestsDirectory) else {
             logger.error("Failed to build finderagent:// URL")
             return
         }

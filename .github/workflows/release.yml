@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Release version (e.g. 0.2)'
-        required: true
-        default: '0.2'
+        description: 'Release version (defaults to VERSION file if empty)'
+        required: false
+        default: ''
 
 permissions:
   contents: write
@@ -21,15 +21,24 @@ jobs:
         working-directory: Packages/SharedCore
         run: swift test
 
+      - name: Resolve version
+        id: ver
+        run: |
+          VER="${{ inputs.version }}"
+          if [[ -z "$VER" ]]; then
+            VER="$(tr -d '[:space:]' < VERSION)"
+          fi
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+
       - name: Build & Package DMG
         run: |
           chmod +x scripts/build_local.sh scripts/package_dmg.sh
-          ./scripts/package_dmg.sh "${{ inputs.version }}"
+          ./scripts/package_dmg.sh "${{ steps.ver.outputs.version }}"
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v${{ inputs.version }}
+          tag_name: v${{ steps.ver.outputs.version }}
           files: |
             dist/*.dmg
             dist/*.sha256

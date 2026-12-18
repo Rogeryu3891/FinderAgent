@@ -9,7 +9,7 @@ OUT_APPEX="$OUT_APP/Contents/PlugIns/FinderAgentSync.appex"
 INSTALL_PATH="/Applications/FinderAgent.app"
 SKIP_INSTALL="${SKIP_INSTALL:-0}"
 APP_VERSION="${APP_VERSION:-$(tr -d '[:space:]' < "$ROOT_DIR/VERSION")}"
-APP_BUILD="${APP_BUILD:-4}"
+APP_BUILD="${APP_BUILD:-$(git -C "$ROOT_DIR" rev-list --count HEAD 2>/dev/null || echo 5)}"
 
 rm -rf "$BUILD_DIR"
 mkdir -p "$STAGE_DIR" "$BUILD_DIR/modules"
@@ -36,6 +36,7 @@ swiftc -parse-as-library \
   -framework ApplicationServices \
   -framework Foundation \
   -framework CryptoKit \
+  -framework UserNotifications \
   "${SHARED_SOURCES[@]}" \
   -o "$BUILD_DIR/modules/libSharedCore.dylib"
 
