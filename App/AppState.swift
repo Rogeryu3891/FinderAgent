@@ -40,7 +40,7 @@ final class AppState: ObservableObject {
     private var templateRescanWork: DispatchWorkItem?
 
     init() {
-        self.currentAppVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.23"
+        self.currentAppVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.24"
         self.dispatcher = AgentDispatcher(configStore: configStore)
         self.configStore.ensureDirectories()
 
