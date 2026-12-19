@@ -9,20 +9,29 @@ final class FinderAgentAppDelegate: NSObject, NSApplicationDelegate {
     private let fallbackDispatcher = AgentDispatcher()
 
     func application(_ application: NSApplication, open urls: [URL]) {
+        DispatchQueue.global(qos: .utility).async {
+            ConfigStore.purgeStaleRequests()
+        }
         for url in urls {
             Task { @MainActor in
-                let expectedToken: String
+                var expectedToken: String
                 if let state = self.appState {
                     expectedToken = state.config.ipcToken
                 } else {
                     expectedToken = self.fallbackConfigStore.load().ipcToken
                 }
+                if expectedToken.isEmpty {
+                    expectedToken = self.fallbackConfigStore.mirrorIPCToken() ?? ""
+                }
 
-                guard let request = ActionRequest.from(
-                    url: url,
-                    expectedToken: expectedToken.isEmpty ? nil : expectedToken,
-                    requestsDirectory: ConfigStore.finderSyncRequestsDirectory()
-                ) else {
+                // Fail closed: never accept finderagent:// requests without a token,
+                // otherwise any process or web page could trigger configured actions.
+                guard !expectedToken.isEmpty,
+                      let request = ActionRequest.from(
+                          url: url,
+                          expectedToken: expectedToken,
+                          requestsDirectory: ConfigStore.finderSyncRequestsDirectory()
+                      ) else {
                     return
                 }
 
@@ -109,7 +118,7 @@ struct FinderAgentApp: App {
             }
             Divider()
             Button(L10n.t(lang, zh: "同步配置到 Finder", en: "Sync Config to Finder")) {
-                state.persistConfig()
+                state.persistConfig(force: true)
             }
             Button(L10n.t(lang, zh: "重启 Finder", en: "Relaunch Finder")) {
                 state.relaunchFinder()

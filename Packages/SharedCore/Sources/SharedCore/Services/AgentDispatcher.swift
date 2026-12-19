@@ -194,37 +194,33 @@ public final class AgentDispatcher {
                 }
 
             case .shellHook:
-                runInBackground(queue: Self.fileOpsQueue) {
+                // Hooks run on their own queue with a hard timeout so a long-running
+                // or hung hook can never starve file creation / terminal launches.
+                runInBackground(queue: Self.hookQueue) {
                     let workingDir = self.resolveWorkingDirectory(for: request).path
-                    let process = Process()
-                    process.executableURL = URL(fileURLWithPath: "/bin/zsh")
-                    process.arguments = ["-lc", agent.commandOrApp]
-                    process.currentDirectoryURL = URL(fileURLWithPath: workingDir)
-                    var env = ProcessInfo.processInfo.environment
-                    env["FP_CURRENT_DIR"] = workingDir
-                    env["FP_SELECTED_PATHS"] = paths.joined(separator: "\n")
-                    env["FP_SELECTION_COUNT"] = "\(paths.count)"
-                    process.environment = env
-                    let errPipe = Pipe()
-                    process.standardOutput = FileHandle.nullDevice
-                    process.standardError = errPipe
-                    do {
-                        try process.run()
-                    } catch {
-                        return {
-                            self.notify(config, title: L10n.t(lang, zh: "执行 \(agentName) 失败", en: "\(agentName) Failed"), body: error.localizedDescription)
-                        }
-                    }
-                    let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
-                    process.waitUntilExit()
-                    let status = process.terminationStatus
-                    let errText = (String(data: errData, encoding: .utf8) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    let result = Self.runShellHook(
+                        command: agent.commandOrApp,
+                        workingDir: workingDir,
+                        paths: paths,
+                        timeout: Self.shellHookTimeout
+                    )
                     return {
-                        if status == 0 {
-                            self.notify(config, title: L10n.t(lang, zh: "已触发 \(agentName)", en: "Triggered \(agentName)"), body: workingDir)
-                        } else {
-                            let detail = errText.isEmpty ? "exit code \(status)" : String(errText.prefix(160))
-                            self.notify(config, title: L10n.t(lang, zh: "执行 \(agentName) 失败", en: "\(agentName) Failed"), body: detail)
+                        switch result {
+                        case .launchFailed(let reason):
+                            self.notify(config, title: L10n.t(lang, zh: "执行 \(agentName) 失败", en: "\(agentName) Failed"), body: reason)
+                        case .timedOut:
+                            self.notify(
+                                config,
+                                title: L10n.t(lang, zh: "执行 \(agentName) 超时", en: "\(agentName) Timed Out"),
+                                body: L10n.t(lang, zh: "超过 \(Int(Self.shellHookTimeout)) 秒已终止；长时间任务请在脚本中用 & 或 nohup 放到后台", en: "Terminated after \(Int(Self.shellHookTimeout))s; background long tasks with & or nohup")
+                            )
+                        case .exited(let status, let errText):
+                            if status == 0 {
+                                self.notify(config, title: L10n.t(lang, zh: "已触发 \(agentName)", en: "Triggered \(agentName)"), body: workingDir)
+                            } else {
+                                let detail = errText.isEmpty ? "exit code \(status)" : String(errText.prefix(160))
+                                self.notify(config, title: L10n.t(lang, zh: "执行 \(agentName) 失败", en: "\(agentName) Failed"), body: detail)
+                            }
                         }
                     }
                 }
@@ -321,7 +317,7 @@ public final class AgentDispatcher {
                 func pollAndPaste(attempt: Int) {
                     DispatchQueue.main.async {
                         guard Self.isAccessibilityTrusted() else {
-                            Self.requestAccessibilityPermission()
+                            Self.requestAccessibilityPermissionOncePerLaunch()
                             let wasGrantedBefore = UserDefaults.standard.bool(forKey: "FinderAgent.wasAccessibilityGranted")
                             let body = wasGrantedBefore
                                 ? L10n.t(
@@ -469,6 +465,92 @@ public final class AgentDispatcher {
         return q
     }()
 
+    private static let hookQueue: OperationQueue = {
+        let q = OperationQueue()
+        q.name = "com.finderagent.dispatcher.hooks"
+        q.qualityOfService = .utility
+        q.maxConcurrentOperationCount = 4
+        return q
+    }()
+
+    static let shellHookTimeout: TimeInterval = 60
+
+    public enum ShellHookResult: Equatable, Sendable {
+        case exited(status: Int32, stderr: String)
+        case timedOut
+        case launchFailed(String)
+    }
+
+    /// Runs a user shell hook with a hard timeout. stderr is drained incrementally
+    /// (capped at 4 KB) via readabilityHandler, so a background grandchild that
+    /// inherits stderr can no longer block us waiting for EOF.
+    public static func runShellHook(
+        command: String,
+        workingDir: String,
+        paths: [String],
+        timeout: TimeInterval
+    ) -> ShellHookResult {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/zsh")
+        process.arguments = ["-lc", command]
+        process.currentDirectoryURL = URL(fileURLWithPath: workingDir)
+        var env = ProcessInfo.processInfo.environment
+        env["FP_CURRENT_DIR"] = workingDir
+        env["FP_SELECTED_PATHS"] = paths.joined(separator: "\n")
+        env["FP_SELECTION_COUNT"] = "\(paths.count)"
+        process.environment = env
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = FileHandle.nullDevice
+
+        let errPipe = Pipe()
+        process.standardError = errPipe
+        let errLock = NSLock()
+        var errData = Data()
+        let errCap = 4096
+        errPipe.fileHandleForReading.readabilityHandler = { handle in
+            let chunk = handle.availableData
+            if chunk.isEmpty {
+                handle.readabilityHandler = nil
+                return
+            }
+            errLock.lock()
+            if errData.count < errCap {
+                errData.append(chunk.prefix(errCap - errData.count))
+            }
+            errLock.unlock()
+        }
+
+        let done = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in done.signal() }
+
+        do {
+            try process.run()
+        } catch {
+            errPipe.fileHandleForReading.readabilityHandler = nil
+            return .launchFailed(error.localizedDescription)
+        }
+
+        var timedOut = false
+        if done.wait(timeout: .now() + timeout) == .timedOut {
+            timedOut = true
+            process.terminate()
+            if done.wait(timeout: .now() + 2) == .timedOut {
+                kill(process.processIdentifier, SIGKILL)
+                _ = done.wait(timeout: .now() + 1)
+            }
+        }
+        errPipe.fileHandleForReading.readabilityHandler = nil
+        try? errPipe.fileHandleForReading.close()
+
+        if timedOut {
+            return .timedOut
+        }
+        errLock.lock()
+        let text = (String(data: errData, encoding: .utf8) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        errLock.unlock()
+        return .exited(status: process.terminationStatus, stderr: text)
+    }
+
     /// Runs `work` on a bounded background OperationQueue; the returned closure runs on main.
     private func runInBackground(queue: OperationQueue = AgentDispatcher.heavyQueue, _ work: @escaping () -> (() -> Void)) {
         queue.addOperation {
@@ -592,6 +674,21 @@ public final class AgentDispatcher {
         let key = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
         let options = [key: true] as CFDictionary
         _ = AXIsProcessTrustedWithOptions(options)
+    }
+
+    private static let promptLock = NSLock()
+    private static var didPromptAccessibilityThisLaunch = false
+
+    /// Auto-paste path: show the system Accessibility prompt at most once per
+    /// launch instead of on every invocation (the notification explains the rest).
+    static func requestAccessibilityPermissionOncePerLaunch() {
+        promptLock.lock()
+        let shouldPrompt = !didPromptAccessibilityThisLaunch
+        didPromptAccessibilityThisLaunch = true
+        promptLock.unlock()
+        if shouldPrompt {
+            requestAccessibilityPermission()
+        }
     }
 
     public static func postCommandV() {

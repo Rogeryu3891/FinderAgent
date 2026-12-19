@@ -369,4 +369,80 @@ struct SharedCoreTests {
         #expect(ExecutableResolver.desktopAppBundleIdentifiers(for: "ChatGPT.app").contains("com.openai.chat"))
         #expect(!ExecutableResolver.desktopAppBundleIdentifiers(for: "Antigravity.app").isEmpty)
     }
+
+    @Test("TemplateEngine inferTextExtension checks only the shebang line for python")
+    func inferTextExtensionShebangOnly() {
+        let shCallingPython = "#!/usr/bin/env zsh\npython3 script.py\n"
+        #expect(TemplateEngine.inferTextExtension(for: shCallingPython) == "sh")
+        let pyShebang = "#!/usr/bin/env python3\nprint('ok')\n"
+        #expect(TemplateEngine.inferTextExtension(for: pyShebang) == "py")
+    }
+
+    @Test("ConfigStore purges stale request files and preserves backup on no-op saves")
+    func purgeStaleRequestsAndBackupPreservation() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("FinderAgentPurgeTests-\(UUID().uuidString)", isDirectory: true)
+        let reqDir = root.appendingPathComponent("Requests", isDirectory: true)
+        let mirrorURL = root.appendingPathComponent("Mirror/config.json")
+        try FileManager.default.createDirectory(at: reqDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let oldReq = reqDir.appendingPathComponent("req-old.json")
+        let freshReq = reqDir.appendingPathComponent("req-fresh.json")
+        let otherFile = reqDir.appendingPathComponent("notes.json")
+        for file in [oldReq, freshReq, otherFile] {
+            try Data("{}".utf8).write(to: file)
+        }
+        let oldDate = Date().addingTimeInterval(-1200)
+        try FileManager.default.setAttributes([.modificationDate: oldDate], ofItemAtPath: oldReq.path)
+
+        let removed = ConfigStore.purgeStaleRequests(in: reqDir, olderThan: 600)
+        #expect(removed == 1)
+        #expect(!FileManager.default.fileExists(atPath: oldReq.path))
+        #expect(FileManager.default.fileExists(atPath: freshReq.path))
+        #expect(FileManager.default.fileExists(atPath: otherFile.path))
+
+        // Saving identical config twice must not overwrite config.json.bak with the new config
+        let store = ConfigStore(primaryDirectory: root.appendingPathComponent("Primary", isDirectory: true), mirrorConfigURL: mirrorURL)
+        var v1 = AppConfig.default
+        v1.language = .zhHans
+        try store.save(v1, notifyExtension: false)
+
+        var v2 = store.load()
+        v2.language = .en
+        try store.save(v2, notifyExtension: false)
+        try store.save(v2, notifyExtension: false) // no-op save
+
+        let bakData = try Data(contentsOf: store.backupConfigURL)
+        let bakConfig = try JSONDecoder().decode(AppConfig.self, from: bakData)
+        #expect(bakConfig.language == .zhHans)
+        #expect(store.mirrorIPCToken() == v2.ipcToken)
+    }
+
+    @Test("AgentDispatcher runShellHook enforces timeout and captures stderr")
+    func shellHookTimeoutAndStderr() {
+        let tmp = FileManager.default.temporaryDirectory.path
+        let ok = AgentDispatcher.runShellHook(command: "echo err >&2; exit 2", workingDir: tmp, paths: [], timeout: 5)
+        #expect(ok == .exited(status: 2, stderr: "err"))
+
+        let timedOut = AgentDispatcher.runShellHook(command: "sleep 10", workingDir: tmp, paths: [], timeout: 0.3)
+        #expect(timedOut == .timedOut)
+    }
+
+    @Test("PathFormatter markdownContext reports total output limit when budget runs out")
+    func markdownContextTotalBudgetMessage() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("FinderAgentMDBudget-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let f1 = dir.appendingPathComponent("a.txt")
+        let f2 = dir.appendingPathComponent("b.txt")
+        try String(repeating: "a", count: 400).write(to: f1, atomically: true, encoding: .utf8)
+        try String(repeating: "b", count: 400).write(to: f2, atomically: true, encoding: .utf8)
+
+        let md = PathFormatter.markdownContext(forPaths: [f1.path, f2.path], maxBytesPerFile: 1024, maxTotalBytes: 500)
+        #expect(md.contains("Reached total Markdown output limit"))
+        #expect(!md.contains("exceeds limit"))
+    }
 }

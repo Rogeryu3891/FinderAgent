@@ -4,30 +4,52 @@ import Foundation
 public enum ExecutableResolver {
     // Lookups hit the filesystem and LaunchServices; SwiftUI re-renders call them
     // many times per second, so results are memoized with a short TTL.
-    private static let cacheLock = NSLock()
-    private static var executableCache: [String: (value: String?, at: Date)] = [:]
-    private static var appCache: [String: (value: URL?, at: Date)] = [:]
-    private static let cacheTTL: TimeInterval = 30
+    /// Thread-safe TTL cache. The dictionary is only ever touched while holding
+    /// the lock (the previous `inout static var` design kept an unprotected
+    /// access open for the whole lookup, racing main vs. background callers).
+    private final class TTLCache<Value>: @unchecked Sendable {
+        private let lock = NSLock()
+        private var store: [String: (value: Value, at: Date)] = [:]
+        private var generation = 0
+        private let ttl: TimeInterval
 
-    public static func invalidateCache() {
-        cacheLock.lock()
-        executableCache.removeAll()
-        appCache.removeAll()
-        cacheLock.unlock()
+        init(ttl: TimeInterval) { self.ttl = ttl }
+
+        func value(forKey key: String, compute: () -> Value) -> Value {
+            lock.lock()
+            if let hit = store[key], Date().timeIntervalSince(hit.at) < ttl {
+                lock.unlock()
+                return hit.value
+            }
+            let startGeneration = generation
+            lock.unlock()
+
+            let computed = compute()
+
+            lock.lock()
+            // Drop results computed across an invalidate() so stale data is not re-cached.
+            if generation == startGeneration {
+                store[key] = (computed, Date())
+            }
+            lock.unlock()
+            return computed
+        }
+
+        func removeAll() {
+            lock.lock()
+            store.removeAll()
+            generation &+= 1
+            lock.unlock()
+        }
     }
 
-    private static func cached<T>(_ store: inout [String: (value: T, at: Date)], key: String, compute: () -> T) -> T {
-        cacheLock.lock()
-        if let hit = store[key], Date().timeIntervalSince(hit.at) < cacheTTL {
-            cacheLock.unlock()
-            return hit.value
-        }
-        cacheLock.unlock()
-        let value = compute()
-        cacheLock.lock()
-        store[key] = (value, Date())
-        cacheLock.unlock()
-        return value
+    private static let cacheTTL: TimeInterval = 30
+    private static let executableCache = TTLCache<String?>(ttl: cacheTTL)
+    private static let appCache = TTLCache<URL?>(ttl: cacheTTL)
+
+    public static func invalidateCache() {
+        executableCache.removeAll()
+        appCache.removeAll()
     }
 
     public static func defaultSearchDirectories() -> [String] {
@@ -46,7 +68,7 @@ public enum ExecutableResolver {
     }
 
     public static func resolveExecutable(_ command: String) -> String? {
-        cached(&executableCache, key: command) { uncachedResolveExecutable(command) }
+        executableCache.value(forKey: command) { uncachedResolveExecutable(command) }
     }
 
     private static func uncachedResolveExecutable(_ command: String) -> String? {
@@ -75,7 +97,7 @@ public enum ExecutableResolver {
 
     public static func resolveAppBundle(_ appNames: [String], bundleIdentifiers: [String] = []) -> URL? {
         let key = (bundleIdentifiers + ["|"] + appNames).joined(separator: ",")
-        return cached(&appCache, key: key) { uncachedResolveAppBundle(appNames, bundleIdentifiers: bundleIdentifiers) }
+        return appCache.value(forKey: key) { uncachedResolveAppBundle(appNames, bundleIdentifiers: bundleIdentifiers) }
     }
 
     private static func uncachedResolveAppBundle(_ appNames: [String], bundleIdentifiers: [String]) -> URL? {

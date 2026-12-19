@@ -44,42 +44,70 @@ final class ExtensionState: @unchecked Sendable {
     private let volumeQueue = DispatchQueue(label: "com.finderagent.FinderSync.volumes", qos: .utility)
     private var pendingVolumeRefresh: DispatchWorkItem?
     private var lastDiagnosticsWrite: Date = .distantPast
+    private let diagnosticsThrottleInterval: TimeInterval = 30.0
     private var monitoredRootsCount: Int = 1
 
     private init() {}
 
-    // MARK: Config (cached; reloaded only when config.json mtime changes)
+    // MARK: Config (cached; reloaded off-main on notification or throttled mtime check)
 
     func config() -> AppConfig {
         let now = Date()
         lock.lock()
-        if hasLoadedConfig && now.timeIntervalSince(lastStatCheck) < statThrottleInterval {
+        if hasLoadedConfig {
+            let cached = cachedConfig
+            let shouldCheck = now.timeIntervalSince(lastStatCheck) >= statThrottleInterval
+            if shouldCheck {
+                lastStatCheck = now
+            }
+            lock.unlock()
+            if shouldCheck {
+                reloadConfigAsync(force: false)
+            }
+            return cached
+        }
+        lock.unlock()
+
+        // Cold-start fallback if the pre-warm on volumeQueue hasn't finished yet.
+        return reloadConfigSync(force: true)
+    }
+
+    @discardableResult
+    private func reloadConfigSync(force: Bool) -> AppConfig {
+        let now = Date()
+        let url = configStore.primaryConfigURL
+        let mtime = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date
+
+        lock.lock()
+        let needsLoad = force || !hasLoadedConfig || mtime != cachedConfigMTime
+        if !needsLoad {
+            lastStatCheck = now
             let cached = cachedConfig
             lock.unlock()
             return cached
         }
         lock.unlock()
 
-        let url = configStore.primaryConfigURL
-        let mtime = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date
+        let loaded = configStore.load()
 
         lock.lock()
         defer { lock.unlock() }
+        cachedConfig = loaded
+        cachedConfigMTime = mtime
+        hasLoadedConfig = true
         lastStatCheck = now
-        if !hasLoadedConfig || mtime != cachedConfigMTime {
-            cachedConfig = configStore.load()
-            cachedConfigMTime = mtime
-            hasLoadedConfig = true
-            pruneTagsLocked(for: cachedConfig)
-        }
+        pruneTagsLocked(for: cachedConfig)
         return cachedConfig
     }
 
+    func reloadConfigAsync(force: Bool) {
+        volumeQueue.async { [weak self] in
+            _ = self?.reloadConfigSync(force: force)
+        }
+    }
+
     func invalidateConfig() {
-        lock.lock()
-        hasLoadedConfig = false
-        lastStatCheck = .distantPast
-        lock.unlock()
+        reloadConfigAsync(force: true)
     }
 
     // MARK: Tag registry
@@ -132,7 +160,8 @@ final class ExtensionState: @unchecked Sendable {
     func recordMenuBuilt(elapsedMs: Double) {
         let now = Date()
         lock.lock()
-        guard now.timeIntervalSince(lastDiagnosticsWrite) >= 5 else {
+        let isSlow = elapsedMs >= 50
+        guard isSlow || now.timeIntervalSince(lastDiagnosticsWrite) >= diagnosticsThrottleInterval else {
             lock.unlock()
             return
         }
@@ -197,8 +226,8 @@ final class ExtensionState: @unchecked Sendable {
             object: nil,
             queue: nil
         ) { [weak self] _ in
-            self?.invalidateConfig()
-            logger.notice("Config change notification received")
+            self?.reloadConfigAsync(force: true)
+            logger.notice("Config change notification received; reloading off-main")
         }
     }
 
@@ -218,9 +247,7 @@ final class ExtensionState: @unchecked Sendable {
         }
         logger.notice("Monitoring \(roots.count, privacy: .public) roots (sync init): \(roots.map(\.path).sorted().joined(separator: ", "), privacy: .public)")
 
-        volumeQueue.async { [weak self] in
-            _ = self?.config()
-        }
+        reloadConfigAsync(force: false)
     }
 
     private func scheduleVolumeRefresh(delay: TimeInterval) {
@@ -529,10 +556,19 @@ class FinderSync: FIFinderSync {
         } else if let first = selected.first {
             directory = URL(fileURLWithPath: first).deletingLastPathComponent().path
         } else {
-            directory = NSHomeDirectory()
+            directory = Self.realHomeDirectory
         }
         return (directory, selected)
     }
+
+    /// NSHomeDirectory() inside the sandboxed extension returns the container
+    /// (~/Library/Containers/<id>/Data); resolve the user's real home instead.
+    private static let realHomeDirectory: String = {
+        if let pw = getpwuid(getuid()), let dir = pw.pointee.pw_dir {
+            return String(cString: dir)
+        }
+        return "/Users/\(NSUserName())"
+    }()
 
     private func dispatchToHost(kind: ActionKind, argument: String?, context: (directory: String, selected: [String])) {
         let cfg = state.config()

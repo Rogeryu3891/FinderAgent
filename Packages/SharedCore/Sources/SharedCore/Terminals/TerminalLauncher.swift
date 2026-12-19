@@ -1,4 +1,5 @@
 import AppKit
+import CoreServices
 import Foundation
 
 public enum TerminalLaunchOutcome: Equatable, Sendable {
@@ -26,9 +27,38 @@ public enum TerminalLauncher {
         text
             .replacingOccurrences(of: "\\", with: "\\\\")
             .replacingOccurrences(of: "\"", with: "\\\"")
+            .replacingOccurrences(of: "\r", with: "\\r")
+            .replacingOccurrences(of: "\n", with: "\\n")
     }
 
-    private static func runAppleScript(_ source: String, timeoutSeconds: TimeInterval = 8) -> String? {
+    /// Picks an osascript timeout. The first time we drive a terminal, macOS shows
+    /// an Automation consent dialog that blocks osascript until the user answers;
+    /// killing it after a few seconds made the very first launch always "fail".
+    static func appleScriptTimeout(forBundleID bundleID: String) -> TimeInterval {
+        var target = AEAddressDesc()
+        let created = bundleID.withCString { ptr -> OSErr in
+            AECreateDesc(DescType(typeApplicationBundleID), ptr, strlen(ptr), &target)
+        }
+        guard created == noErr else { return 30 }
+        defer { AEDisposeDesc(&target) }
+        let status = AEDeterminePermissionToAutomateTarget(
+            &target,
+            AEEventClass(typeWildCard),
+            AEEventID(typeWildCard),
+            false
+        )
+        switch Int(status) {
+        case Int(noErr):
+            return 15
+        case Int(errAEEventWouldRequireUserConsent):
+            return 120
+        default:
+            // procNotFound (app not running yet) etc.: allow for cold launch + possible prompt.
+            return 60
+        }
+    }
+
+    private static func runAppleScript(_ source: String, timeoutSeconds: TimeInterval = 15) -> String? {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
         process.arguments = ["-e", source]
@@ -120,12 +150,21 @@ public enum TerminalLauncher {
 
     private static func launchITerm2(shellCommand: String, hasCommand: Bool) -> TerminalLaunchOutcome {
         let escaped = escapeForAppleScript(shellCommand)
+        // When iTerm2 is cold-launched it opens its own default window shortly
+        // after `activate`; wait for it instead of creating a second one.
         let script = """
+        set wasRunning to application id "com.googlecode.iterm2" is running
         tell application id "com.googlecode.iterm2"
             activate
+            if not wasRunning then
+                repeat 30 times
+                    if (count of windows) > 0 then exit repeat
+                    delay 0.1
+                end repeat
+            end if
             if (count of windows) = 0 then
                 create window with default profile
-            else
+            else if wasRunning then
                 tell current window
                     create tab with default profile
                 end tell
@@ -135,7 +174,7 @@ public enum TerminalLauncher {
             end tell
         end tell
         """
-        if let err = runAppleScript(script) {
+        if let err = runAppleScript(script, timeoutSeconds: appleScriptTimeout(forBundleID: "com.googlecode.iterm2")) {
             return .failed(.iTerm2, reason: err)
         }
         return hasCommand ? .executedCommand(.iTerm2) : .openedDirectoryOnly(.iTerm2)
@@ -143,13 +182,28 @@ public enum TerminalLauncher {
 
     private static func launchAppleTerminal(shellCommand: String, hasCommand: Bool) -> TerminalLaunchOutcome {
         let escaped = escapeForAppleScript(shellCommand)
+        // Cold launch: Terminal opens a default window itself; reuse it rather
+        // than letting `do script` open a second one.
         let script = """
-        tell application "Terminal"
+        set wasRunning to application id "com.apple.Terminal" is running
+        tell application id "com.apple.Terminal"
             activate
-            do script "\(escaped)"
+            if wasRunning then
+                do script "\(escaped)"
+            else
+                repeat 30 times
+                    if (count of windows) > 0 then exit repeat
+                    delay 0.1
+                end repeat
+                if (count of windows) > 0 then
+                    do script "\(escaped)" in window 1
+                else
+                    do script "\(escaped)"
+                end if
+            end if
         end tell
         """
-        if let err = runAppleScript(script) {
+        if let err = runAppleScript(script, timeoutSeconds: appleScriptTimeout(forBundleID: "com.apple.Terminal")) {
             return .failed(.appleTerminal, reason: err)
         }
         return hasCommand ? .executedCommand(.appleTerminal) : .openedDirectoryOnly(.appleTerminal)

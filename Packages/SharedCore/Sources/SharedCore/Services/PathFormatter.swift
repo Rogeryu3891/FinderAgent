@@ -75,6 +75,14 @@ public enum PathFormatter {
     /// files or symlinks to huge files never exhaust memory.
     public static func readLimitedData(atPath path: String, maxBytes: Int) -> LimitedReadResult {
         let resolvedPath = URL(fileURLWithPath: cleanPath(path)).resolvingSymlinksInPath().path
+        // Cheap size pre-check: reject oversized regular files without reading
+        // `maxBytes` of data first (matters on SMB/NFS volumes).
+        if let attrs = try? FileManager.default.attributesOfItem(atPath: resolvedPath),
+           (attrs[.type] as? FileAttributeType) == .typeRegular,
+           let size = (attrs[.size] as? NSNumber)?.intValue,
+           size > maxBytes {
+            return .exceededLimit(limit: maxBytes)
+        }
         guard let handle = FileHandle(forReadingAtPath: resolvedPath) else {
             return .failed("Cannot open file for reading.")
         }
@@ -157,6 +165,14 @@ public enum PathFormatter {
 
             processedFiles += 1
             let remainingBudget = maxTotalBytes - totalBytes
+            if remainingBudget < maxBytesPerFile,
+               let size = (try? fm.attributesOfItem(atPath: resolvedURL.path))?[.size] as? NSNumber,
+               size.intValue > remainingBudget {
+                // The file itself may be small; it is the shared total budget that
+                // ran out, so say that instead of a misleading per-file limit.
+                blocks.append("> Reached total Markdown output limit (\(maxTotalBytes) bytes). Remaining items skipped.")
+                break
+            }
             let effectiveLimit = min(maxBytesPerFile, max(0, remainingBudget))
             switch readLimitedData(atPath: path, maxBytes: effectiveLimit) {
             case .ok(let data):

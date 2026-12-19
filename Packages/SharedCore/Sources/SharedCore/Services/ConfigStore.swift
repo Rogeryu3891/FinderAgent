@@ -36,7 +36,7 @@ public struct ConfigSaveResult: Equatable, Sendable {
     }
 }
 
-public final class ConfigStore {
+public final class ConfigStore: Sendable {
     public static let configChangedNotification = Notification.Name("com.finderagent.configDidChange")
     public static let finderSyncContainerID = "com.finderagent.app.FinderSync"
 
@@ -50,6 +50,36 @@ public final class ConfigStore {
     public static func finderSyncRequestsDirectory() -> URL {
         FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Containers/\(Self.finderSyncContainerID)/Data/Library/Application Support/FinderAgent/Requests", isDirectory: true)
+    }
+
+    /// Deletes file-backed IPC requests older than `maxAge`. Requests that were
+    /// rejected (bad token) or never consumed (host crashed) would otherwise
+    /// accumulate forever in the extension container and leak user paths.
+    @discardableResult
+    public static func purgeStaleRequests(in directory: URL = finderSyncRequestsDirectory(), olderThan maxAge: TimeInterval = 600, now: Date = Date()) -> Int {
+        let fm = FileManager.default
+        guard let items = try? fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.contentModificationDateKey]) else {
+            return 0
+        }
+        var removed = 0
+        for url in items where url.lastPathComponent.hasPrefix("req-") && url.pathExtension == "json" {
+            let mtime = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? .distantPast
+            if now.timeIntervalSince(mtime) > maxAge, (try? fm.removeItem(at: url)) != nil {
+                removed += 1
+            }
+        }
+        return removed
+    }
+
+    /// IPC token currently used by the FinderSync extension (read from its mirror config).
+    public func mirrorIPCToken() -> String? {
+        guard let mirrorURL = mirrorConfigURL,
+              let data = try? Data(contentsOf: mirrorURL),
+              let mirror = try? JSONDecoder().decode(AppConfig.self, from: data),
+              !mirror.ipcToken.isEmpty else {
+            return nil
+        }
+        return mirror.ipcToken
     }
 
     public static func generateIPCToken() -> String {
@@ -161,20 +191,23 @@ public final class ConfigStore {
             mutable.ipcToken = Self.generateIPCToken()
         }
 
-        // Maintain a verified backup of the previous config before overwriting
-        if fm.fileExists(atPath: primaryConfigURL.path),
-           let existingData = try? Data(contentsOf: primaryConfigURL),
-           (try? JSONDecoder().decode(AppConfig.self, from: existingData)) != nil {
-            try? existingData.write(to: backupConfigURL, options: .atomic)
-            try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: backupConfigURL.path)
-        }
-
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         let data = try encoder.encode(mutable)
 
-        try data.write(to: primaryConfigURL, options: .atomic)
-        try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: primaryConfigURL.path)
+        // Maintain a verified backup of the previous config before overwriting.
+        // Skip entirely when content is unchanged so repeated saves never clobber
+        // the backup with an identical copy (and avoid a redundant JSON decode).
+        let existingData = try? Data(contentsOf: primaryConfigURL)
+        if existingData != data {
+            if let existingData,
+               (try? JSONDecoder().decode(AppConfig.self, from: existingData)) != nil {
+                try? existingData.write(to: backupConfigURL, options: .atomic)
+                try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: backupConfigURL.path)
+            }
+            try data.write(to: primaryConfigURL, options: .atomic)
+            try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: primaryConfigURL.path)
+        }
 
         var syncedMirror = true
         var mirrorError: String? = nil

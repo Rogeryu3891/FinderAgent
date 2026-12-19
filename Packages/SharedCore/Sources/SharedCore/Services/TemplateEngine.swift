@@ -131,7 +131,10 @@ public enum TemplateEngine {
     public static func inferTextExtension(for content: String) -> String {
         let trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.hasPrefix("#!/") {
-            return trimmed.contains("python") ? "py" : "sh"
+            // Only the shebang line decides the interpreter; a shell script that
+            // merely mentions python later on must stay `.sh`.
+            let shebang = trimmed.prefix(while: { $0 != "\n" && $0 != "\r" })
+            return shebang.contains("python") ? "py" : "sh"
         }
         if (trimmed.hasPrefix("{") && trimmed.hasSuffix("}")) || (trimmed.hasPrefix("[") && trimmed.hasSuffix("]")) {
             if let data = trimmed.data(using: .utf8),

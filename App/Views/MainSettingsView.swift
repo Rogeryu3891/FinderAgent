@@ -149,7 +149,7 @@ private struct GeneralTab: View {
                         Text(option.fullLabel).tag(option)
                     }
                 }
-                .onChange(of: state.config.language) { _, _ in state.persistConfig() }
+                // Persisted by the header picker's onChange (avoid a duplicate save).
 
                 Picker(L10n.t(lang, zh: "菜单展开方式", en: "Menu Layout"), selection: $state.config.menuStyle) {
                     Text(L10n.t(lang, zh: "一级菜单直接展开（推荐）", en: "Top-Level Direct (Recommended)")).tag(MenuStyle.flat)
@@ -173,7 +173,7 @@ private struct GeneralTab: View {
             Section(L10n.t(lang, zh: "默认开发者工具", en: "Default Developer Tools")) {
                 Picker(L10n.t(lang, zh: "默认终端", en: "Default Terminal"), selection: $state.config.defaultTerminal) {
                     ForEach(TerminalKind.allCases) { term in
-                        let installed = ExecutableResolver.isTerminalInstalled(term)
+                        let installed = state.installedTerminalSet.contains(term)
                         let tag = L10n.t(lang, zh: "已安装", en: "Installed")
                         let name = L10n.terminalDisplayName(term, language: lang)
                         Text(installed ? "\(name) (\(tag))" : name)
@@ -184,7 +184,7 @@ private struct GeneralTab: View {
 
                 Picker(L10n.t(lang, zh: "默认编辑器", en: "Default Editor"), selection: $state.config.defaultEditor) {
                     ForEach(EditorKind.allCases) { editor in
-                        let installed = ExecutableResolver.isEditorInstalled(editor)
+                        let installed = state.installedEditorSet.contains(editor)
                         let tag = L10n.t(lang, zh: "已安装", en: "Installed")
                         Text(installed ? "\(editor.displayName) (\(tag))" : editor.displayName)
                             .tag(editor)
@@ -353,7 +353,7 @@ private struct AgentsTab: View {
                             HStack(spacing: 6) {
                                 Text(L10n.defaultAgentDisplayName(agent, language: lang))
                                     .fontWeight(.medium)
-                                let available = ExecutableResolver.isAgentAvailable(agent)
+                                let available = state.isAgentAvailable(agent)
                                 Text(available ? L10n.t(lang, zh: "已就绪", en: "Ready") : L10n.t(lang, zh: "未检测到", en: "Not Detected"))
                                     .font(.caption2)
                                     .padding(.horizontal, 6)
@@ -513,7 +513,7 @@ private struct TemplatesTab: View {
                     Button(L10n.t(lang, zh: "打开目录", en: "Open Folder")) { state.openTemplatesFolder() }
                     Button(L10n.t(lang, zh: "重新扫描", en: "Rescan")) {
                         state.refreshDiagnostics()
-                        state.persistConfig()
+                        state.persistConfig(force: true)
                     }
                 }
                 if !state.config.customTemplateNames.isEmpty {
@@ -533,7 +533,7 @@ private struct TemplatesTab: View {
 
 private struct DiagnosticsTab: View {
     @ObservedObject var state: AppState
-    private let cliCandidates: [String] = ["agy", "codex", "claude", "gemini", "rex"]
+    private let cliCandidates: [String] = AppState.cliCandidates
     private var lang: AppLanguage { state.config.language }
 
     var body: some View {
@@ -552,7 +552,7 @@ private struct DiagnosticsTab: View {
                     Button(L10n.t(lang, zh: "打开系统扩展设置", en: "Open Extensions Settings")) { state.openExtensionsSettings() }
                 }
                 HStack {
-                    Button(L10n.t(lang, zh: "立即同步配置", en: "Sync Config Now")) { state.persistConfig() }
+                    Button(L10n.t(lang, zh: "立即同步配置", en: "Sync Config Now")) { state.persistConfig(force: true) }
                     Button(L10n.t(lang, zh: "重启 Finder", en: "Relaunch Finder")) { state.relaunchFinder() }
                     Button(L10n.t(lang, zh: "查看更新日志", en: "Update Log")) { state.openUpdateLog() }
                     Spacer()
@@ -625,7 +625,7 @@ private struct DiagnosticsTab: View {
 
     @ViewBuilder
     private func cliRow(_ cmd: String) -> some View {
-        let resolved = ExecutableResolver.resolveExecutable(cmd)
+        let resolved = state.cliResolution[cmd]
         HStack {
             Text(cmd).font(.system(.body, design: .monospaced))
             Spacer()

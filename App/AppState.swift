@@ -28,6 +28,11 @@ final class AppState: ObservableObject {
     @Published var isMirrorSynced: Bool = true
     @Published var mirrorSyncError: String?
     @Published var extensionDiagnostics: ExtensionDiagnosticsSnapshot?
+    @Published var installedTerminalSet: Set<TerminalKind> = []
+    @Published var installedEditorSet: Set<EditorKind> = []
+    @Published var agentAvailability: [String: Bool] = [:]
+    @Published var cliResolution: [String: String] = [:]
+    private var diagnosticsGeneration = 0
 
     let currentAppVersion: String
     let configStore = ConfigStore()
@@ -38,12 +43,14 @@ final class AppState: ObservableObject {
     private var lastNotifiedTag: String?
     private nonisolated(unsafe) var updateTimer: Timer?
     private var updateCheckTask: Task<Void, Never>?
+    private var updateCheckGeneration = 0
     private var persistDebounceWork: DispatchWorkItem?
+    private var lastPersistedConfig: AppConfig?
     private nonisolated(unsafe) var templateWatcher: DispatchSourceFileSystemObject?
     private var templateRescanWork: DispatchWorkItem?
 
     init() {
-        self.currentAppVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.24"
+        self.currentAppVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.25"
         self.cachedAdHocSigned = AgentDispatcher.isAdHocSigned()
         self.isCurrentBuildAdHocSigned = self.cachedAdHocSigned
         self.dispatcher = AgentDispatcher(configStore: configStore)
@@ -84,6 +91,11 @@ final class AppState: ObservableObject {
             )
         case .corruptedUsingDefault(let corruptedPath, _):
             self.configLoadedCleanly = false
+            // Keep IPC authenticated: reuse the extension's token, or mint an
+            // in-memory one (requests are rejected until the next save syncs it).
+            if initial.ipcToken.isEmpty {
+                initial.ipcToken = configStore.mirrorIPCToken() ?? ConfigStore.generateIPCToken()
+            }
             self.config = initial
             self.isMirrorSynced = configStore.isMirrorInSync()
             self.statusMessage = L10n.t(
@@ -96,6 +108,9 @@ final class AppState: ObservableObject {
         refreshDiagnostics()
         startTemplatesWatcher()
         setupAutoUpdateChecks()
+        DispatchQueue.global(qos: .utility).async {
+            ConfigStore.purgeStaleRequests()
+        }
     }
 
     deinit {
@@ -138,9 +153,17 @@ final class AppState: ObservableObject {
         let current = currentAppVersion
         let lang = config.language
         let stateRef = self
+        updateCheckGeneration &+= 1
+        let generation = updateCheckGeneration
 
         updateCheckTask = Task {
-            defer { stateRef.updateCheckTask = nil }
+            // Only clear the slot if it still belongs to this task; a cancelled
+            // older task must not wipe out the reference to a newer one.
+            defer {
+                if stateRef.updateCheckGeneration == generation {
+                    stateRef.updateCheckTask = nil
+                }
+            }
             do {
                 let result = try await UpdateService.checkLatestRelease(repo: repo, currentVersion: current)
                 if Task.isCancelled { return }
@@ -231,12 +254,22 @@ final class AppState: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.2, execute: work)
     }
 
-    func persistConfig() {
+    func persistConfig(force: Bool = false) {
         persistDebounceWork?.cancel()
         persistDebounceWork = nil
+        // Several views observe the same field (e.g. language in the header and
+        // the General tab, plus the menu-bar toggle); skip redundant writes so a
+        // single change costs one save and doesn't clobber config.json.bak.
+        if !force, isMirrorSynced, let last = lastPersistedConfig, last == config {
+            return
+        }
         do {
             let saveResult = try configStore.save(config, notifyExtension: true)
             config.customTemplateNames = saveResult.scannedTemplates
+            if config.ipcToken.isEmpty {
+                config.ipcToken = configStore.load().ipcToken
+            }
+            lastPersistedConfig = config
             isMirrorSynced = saveResult.syncedMirror
             mirrorSyncError = saveResult.mirrorError
 
@@ -265,8 +298,32 @@ final class AppState: ObservableObject {
         }
     }
 
+    /// Everything `refreshDiagnostics` needs from disk / LaunchServices, gathered
+    /// off the main thread in one pass.
+    private struct DiagnosticsSnapshot: Sendable {
+        let terminals: [TerminalKind]
+        let editors: [EditorKind]
+        let agentAvailability: [String: Bool]
+        let cliResolution: [String: String]
+        let mirrorSynced: Bool
+        let templates: [String]
+        let extensionDiagnostics: ExtensionDiagnosticsSnapshot?
+        let volumes: [String]
+    }
+
+    nonisolated static let cliCandidates: [String] = ["agy", "codex", "claude", "gemini", "rex"]
+
+    /// Availability depends only on mode + command, so key by those (an edited
+    /// agent keeps its id but may point at a different command).
+    nonisolated static func availabilityKey(_ agent: AgentProfile) -> String {
+        "\(agent.mode.rawValue)|\(agent.commandOrApp)"
+    }
+
+    func isAgentAvailable(_ agent: AgentProfile) -> Bool {
+        agentAvailability[Self.availabilityKey(agent)] ?? ExecutableResolver.isAgentAvailable(agent)
+    }
+
     func refreshDiagnostics() {
-        ExecutableResolver.invalidateCache()
         isExtensionEnabled = FIFinderSyncController.isExtensionEnabled
         isAccessibilityGranted = AgentDispatcher.isAccessibilityTrusted()
         let defaults = UserDefaults.standard
@@ -278,30 +335,78 @@ final class AppState: ObservableObject {
             let wasGrantedBefore = defaults.bool(forKey: "FinderAgent.wasAccessibilityGranted")
             needsAccessibilityRegrantAfterUpdate = wasGrantedBefore && cachedAdHocSigned
         }
-        isMirrorSynced = configStore.isMirrorInSync()
-        config.customTemplateNames = configStore.scanCustomTemplateNames()
-        syncDetectedToolsIntoConfig(saveIfChanged: configLoadedCleanly)
 
-        let diagURL = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Containers/\(ConfigStore.finderSyncContainerID)/Data/Library/Application Support/FinderAgent/diagnostics.json")
-        if let diagData = try? Data(contentsOf: diagURL),
-           let snapshot = try? JSONDecoder().decode(ExtensionDiagnosticsSnapshot.self, from: diagData) {
-            extensionDiagnostics = snapshot
-        }
-
-        // Non-blocking mount table lookup (MNT_NOWAIT avoids hanging on sleeping SMB servers)
-        DispatchQueue.global(qos: .utility).async { [weak self] in
-            let vols = AppState.readMountedVolumesNonBlocking()
-            DispatchQueue.main.async {
-                self?.monitoredVolumes = vols
-            }
+        // LaunchServices lookups, file probes, config/mirror reads and the
+        // template scan used to run synchronously here on the main thread every
+        // time the settings window or Diagnostics tab appeared.
+        diagnosticsGeneration &+= 1
+        let generation = diagnosticsGeneration
+        let agents = config.agents
+        let store = configStore
+        let saveIfChanged = configLoadedCleanly
+        Task { [weak self] in
+            let snapshot = await Task.detached(priority: .userInitiated) {
+                AppState.collectDiagnostics(agents: agents, store: store)
+            }.value
+            guard let self, generation == self.diagnosticsGeneration else { return }
+            self.apply(snapshot, saveIfChanged: saveIfChanged)
         }
     }
 
-    private func syncDetectedToolsIntoConfig(saveIfChanged: Bool) {
-        let detectedTerminals = TerminalKind.allCases.filter(ExecutableResolver.isTerminalInstalled)
-        let detectedEditors = EditorKind.allCases.filter(ExecutableResolver.isEditorInstalled)
-        let detectedAgents = config.agents.filter(ExecutableResolver.isAgentAvailable).map(\.id)
+    private nonisolated static func collectDiagnostics(agents: [AgentProfile], store: ConfigStore) -> DiagnosticsSnapshot {
+        ExecutableResolver.invalidateCache()
+        let terminals = TerminalKind.allCases.filter(ExecutableResolver.isTerminalInstalled)
+        let editors = EditorKind.allCases.filter(ExecutableResolver.isEditorInstalled)
+        var availability: [String: Bool] = [:]
+        for agent in agents {
+            availability[availabilityKey(agent)] = ExecutableResolver.isAgentAvailable(agent)
+        }
+        var cli: [String: String] = [:]
+        for cmd in cliCandidates {
+            if let path = ExecutableResolver.resolveExecutable(cmd) {
+                cli[cmd] = path
+            }
+        }
+
+        let diagURL = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Containers/\(ConfigStore.finderSyncContainerID)/Data/Library/Application Support/FinderAgent/diagnostics.json")
+        let diag = (try? Data(contentsOf: diagURL)).flatMap {
+            try? JSONDecoder().decode(ExtensionDiagnosticsSnapshot.self, from: $0)
+        }
+
+        return DiagnosticsSnapshot(
+            terminals: terminals,
+            editors: editors,
+            agentAvailability: availability,
+            cliResolution: cli,
+            mirrorSynced: store.isMirrorInSync(),
+            templates: store.scanCustomTemplateNames(),
+            extensionDiagnostics: diag,
+            // Non-blocking mount table lookup (MNT_NOWAIT avoids hanging on sleeping SMB servers)
+            volumes: readMountedVolumesNonBlocking()
+        )
+    }
+
+    private func apply(_ snapshot: DiagnosticsSnapshot, saveIfChanged: Bool) {
+        installedTerminalSet = Set(snapshot.terminals)
+        installedEditorSet = Set(snapshot.editors)
+        agentAvailability = snapshot.agentAvailability
+        cliResolution = snapshot.cliResolution
+        isMirrorSynced = snapshot.mirrorSynced
+        if let diag = snapshot.extensionDiagnostics {
+            extensionDiagnostics = diag
+        }
+        if monitoredVolumes != snapshot.volumes {
+            monitoredVolumes = snapshot.volumes
+        }
+        if config.customTemplateNames != snapshot.templates {
+            config.customTemplateNames = snapshot.templates
+        }
+        syncDetectedToolsIntoConfig(terminals: snapshot.terminals, editors: snapshot.editors, saveIfChanged: saveIfChanged)
+    }
+
+    private func syncDetectedToolsIntoConfig(terminals detectedTerminals: [TerminalKind], editors detectedEditors: [EditorKind], saveIfChanged: Bool) {
+        let detectedAgents = config.agents.filter(isAgentAvailable).map(\.id)
 
         var changed = false
         if !detectedTerminals.isEmpty && config.installedTerminals != detectedTerminals {
@@ -437,6 +542,7 @@ final class AppState: ObservableObject {
 
     func resetDefaults() {
         var fresh = AppConfig.default
+        fresh.ipcToken = config.ipcToken
         fresh.defaultTerminal = ExecutableResolver.detectBestTerminal()
         fresh.defaultEditor = ExecutableResolver.detectBestEditor()
         config = fresh
