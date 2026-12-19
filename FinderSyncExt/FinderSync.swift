@@ -22,6 +22,8 @@ final class ExtensionState: @unchecked Sendable {
     }
 
     private let lock = NSLock()
+    // Serialize cold reads with background reloads without blocking cache hits.
+    private let configReloadLock = NSLock()
     private let configStore = ConfigStore()
     private var cachedConfig: AppConfig = .default
     private var cachedConfigMTime: Date?
@@ -69,11 +71,14 @@ final class ExtensionState: @unchecked Sendable {
         lock.unlock()
 
         // Cold-start fallback if the pre-warm on volumeQueue hasn't finished yet.
-        return reloadConfigSync(force: true)
+        return reloadConfigSync(force: false)
     }
 
     @discardableResult
     private func reloadConfigSync(force: Bool) -> AppConfig {
+        configReloadLock.lock()
+        defer { configReloadLock.unlock() }
+
         let now = Date()
         let url = configStore.primaryConfigURL
         let mtime = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date

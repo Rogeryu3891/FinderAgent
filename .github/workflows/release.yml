@@ -20,18 +20,31 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Validate release version
+        id: ver
+        shell: bash
+        env:
+          REQUESTED_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          version="$(cat VERSION)"
+          if [[ ! "$version" =~ ^[0-9]+([.][0-9]+)+$ ]]; then
+            echo "::error::Invalid VERSION"
+            exit 1
+          fi
+          if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "::error::Release tag must match v$version"
+            exit 1
+          fi
+          if [[ -n "$REQUESTED_VERSION" && "$REQUESTED_VERSION" != "$version" ]]; then
+            echo "::error::Requested version must match VERSION ($version)"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
       - name: Run tests
         working-directory: Packages/SharedCore
         run: swift test
-
-      - name: Resolve version
-        id: ver
-        run: |
-          VER="${{ inputs.version }}"
-          if [[ -z "$VER" ]]; then
-            VER="$(tr -d '[:space:]' < VERSION)"
-          fi
-          echo "version=$VER" >> "$GITHUB_OUTPUT"
 
       - name: Build & Package DMG
         run: |
