@@ -199,7 +199,8 @@ public final class ConfigStore: Sendable {
         // Skip entirely when content is unchanged so repeated saves never clobber
         // the backup with an identical copy (and avoid a redundant JSON decode).
         let existingData = try? Data(contentsOf: primaryConfigURL)
-        if existingData != data {
+        let primaryChanged = existingData != data
+        if primaryChanged {
             if let existingData,
                (try? JSONDecoder().decode(AppConfig.self, from: existingData)) != nil {
                 try? existingData.write(to: backupConfigURL, options: .atomic)
@@ -211,19 +212,27 @@ public final class ConfigStore: Sendable {
 
         var syncedMirror = true
         var mirrorError: String? = nil
+        var mirrorChanged = false
         if let mirrorURL = mirrorConfigURL {
-            do {
-                let mirrorDir = mirrorURL.deletingLastPathComponent()
-                try fm.createDirectory(at: mirrorDir, withIntermediateDirectories: true)
-                try data.write(to: mirrorURL, options: .atomic)
-                try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: mirrorURL.path)
-            } catch {
-                syncedMirror = false
-                mirrorError = error.localizedDescription
+            // Skip the mirror write (and the reload notification below) when the
+            // extension already has identical bytes, so redundant saves don't
+            // force the FinderSync extension to reload its config.
+            let existingMirror = try? Data(contentsOf: mirrorURL)
+            if existingMirror != data {
+                mirrorChanged = true
+                do {
+                    let mirrorDir = mirrorURL.deletingLastPathComponent()
+                    try fm.createDirectory(at: mirrorDir, withIntermediateDirectories: true)
+                    try data.write(to: mirrorURL, options: .atomic)
+                    try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: mirrorURL.path)
+                } catch {
+                    syncedMirror = false
+                    mirrorError = error.localizedDescription
+                }
             }
         }
 
-        if notifyExtension {
+        if notifyExtension && (primaryChanged || mirrorChanged) {
             DistributedNotificationCenter.default().postNotificationName(
                 Self.configChangedNotification,
                 object: "FinderAgent",

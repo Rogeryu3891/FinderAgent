@@ -279,9 +279,12 @@ public enum UpdateService {
         }
 
         onStage("downloading")
-        var dmgRequest = URLRequest(url: dmgURL, timeoutInterval: 120)
+        var dmgRequest = URLRequest(url: dmgURL, timeoutInterval: 300)
         dmgRequest.setValue("FinderAgent", forHTTPHeaderField: "User-Agent")
-        let (downloadedTmp, dmgResp) = try await URLSession.shared.download(for: dmgRequest)
+        let progressDelegate = DownloadProgressDelegate { percent in
+            onStage("downloading \(percent)%")
+        }
+        let (downloadedTmp, dmgResp) = try await URLSession.shared.download(for: dmgRequest, delegate: progressDelegate)
         guard let dmgHTTP = dmgResp as? HTTPURLResponse else {
             throw UpdateError.httpError(-1)
         }
@@ -307,41 +310,19 @@ public enum UpdateService {
               let expected = parseExpectedSHA256(from: shaText) else {
             throw UpdateError.invalidChecksumFile
         }
-        let actual = try AgentDispatcher.computeSHA256Hex(ofFileAt: stagedDMG.path)
-        if actual.lowercased() != expected {
-            throw UpdateError.checksumMismatch(expected: expected, actual: actual)
-        }
 
-        onStage("extracting")
-        let mountDir = stageDir.appendingPathComponent("mnt", isDirectory: true)
-        try fm.createDirectory(at: mountDir, withIntermediateDirectories: true)
-        let attach = runSync("/usr/bin/hdiutil", arguments: ["attach", stagedDMG.path, "-nobrowse", "-readonly", "-mountpoint", mountDir.path])
-        if attach.status != 0 {
-            throw UpdateError.mountFailed(attach.stderr.isEmpty ? attach.stdout : attach.stderr)
-        }
-        defer {
-            _ = runSync("/usr/bin/hdiutil", arguments: ["detach", mountDir.path, "-quiet"])
-        }
-
-        let mountedApp = mountDir.appendingPathComponent("FinderAgent.app")
-        let mountedBin = mountedApp.appendingPathComponent("Contents/MacOS/FinderAgent")
-        let mountedExt = mountedApp.appendingPathComponent("Contents/PlugIns/FinderAgentSync.appex")
-        guard fm.fileExists(atPath: mountedBin.path), fm.fileExists(atPath: mountedExt.path) else {
-            throw UpdateError.invalidBundle
-        }
-
-        let stagedApp = stageDir.appendingPathComponent("FinderAgent.app")
-        let ditto = runSync("/usr/bin/ditto", arguments: [mountedApp.path, stagedApp.path])
-        guard ditto.status == 0 else {
-            throw UpdateError.installFailed(ditto.stderr)
-        }
-
-        _ = runSync("/usr/bin/xattr", arguments: ["-cr", stagedApp.path])
-        try verifyStagedBundleMetadata(at: stagedApp, expectedVersion: release.version)
-
-        let verify = runSync("/usr/bin/codesign", arguments: ["--verify", "--deep", "--strict", stagedApp.path])
-        guard verify.status == 0 else {
-            throw UpdateError.invalidBundle
+        // Hashing a multi-MB DMG, hdiutil attach, ditto, and codesign are all
+        // blocking calls that can take seconds; run them on a GCD queue instead
+        // of blocking a Swift-concurrency cooperative thread.
+        let releaseVersion = release.version
+        let stagedApp = try await offloadBlocking {
+            try verifyChecksumAndStageBundle(
+                stagedDMG: stagedDMG,
+                stageDir: stageDir,
+                expectedSHA256: expected,
+                releaseVersion: releaseVersion,
+                onStage: onStage
+            )
         }
 
         onStage("installing")
@@ -465,6 +446,71 @@ public enum UpdateService {
         }
     }
 
+    /// Runs a blocking closure on a GCD background queue so it never occupies a
+    /// thread from the Swift-concurrency cooperative pool.
+    private static func offloadBlocking<T: Sendable>(
+        _ body: @escaping @Sendable () throws -> T
+    ) async throws -> T {
+        try await withCheckedThrowingContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                do {
+                    continuation.resume(returning: try body())
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
+    }
+
+    /// Synchronous (blocking) part of the update pipeline: SHA-256 check,
+    /// DMG mount, ditto copy, metadata & codesign verification.
+    private static func verifyChecksumAndStageBundle(
+        stagedDMG: URL,
+        stageDir: URL,
+        expectedSHA256: String,
+        releaseVersion: String,
+        onStage: @escaping @Sendable (String) -> Void
+    ) throws -> URL {
+        let fm = FileManager.default
+        let actual = try AgentDispatcher.computeSHA256Hex(ofFileAt: stagedDMG.path)
+        if actual.lowercased() != expectedSHA256 {
+            throw UpdateError.checksumMismatch(expected: expectedSHA256, actual: actual)
+        }
+
+        onStage("extracting")
+        let mountDir = stageDir.appendingPathComponent("mnt", isDirectory: true)
+        try fm.createDirectory(at: mountDir, withIntermediateDirectories: true)
+        let attach = runSync("/usr/bin/hdiutil", arguments: ["attach", stagedDMG.path, "-nobrowse", "-readonly", "-mountpoint", mountDir.path])
+        if attach.status != 0 {
+            throw UpdateError.mountFailed(attach.stderr.isEmpty ? attach.stdout : attach.stderr)
+        }
+        defer {
+            _ = runSync("/usr/bin/hdiutil", arguments: ["detach", mountDir.path, "-quiet"])
+        }
+
+        let mountedApp = mountDir.appendingPathComponent("FinderAgent.app")
+        let mountedBin = mountedApp.appendingPathComponent("Contents/MacOS/FinderAgent")
+        let mountedExt = mountedApp.appendingPathComponent("Contents/PlugIns/FinderAgentSync.appex")
+        guard fm.fileExists(atPath: mountedBin.path), fm.fileExists(atPath: mountedExt.path) else {
+            throw UpdateError.invalidBundle
+        }
+
+        let stagedApp = stageDir.appendingPathComponent("FinderAgent.app")
+        let ditto = runSync("/usr/bin/ditto", arguments: [mountedApp.path, stagedApp.path])
+        guard ditto.status == 0 else {
+            throw UpdateError.installFailed(ditto.stderr)
+        }
+
+        _ = runSync("/usr/bin/xattr", arguments: ["-cr", stagedApp.path])
+        try verifyStagedBundleMetadata(at: stagedApp, expectedVersion: releaseVersion)
+
+        let verify = runSync("/usr/bin/codesign", arguments: ["--verify", "--deep", "--strict", stagedApp.path])
+        guard verify.status == 0 else {
+            throw UpdateError.invalidBundle
+        }
+        return stagedApp
+    }
+
     private static func runSync(_ executable: String, arguments: [String]) -> (status: Int32, stdout: String, stderr: String) {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: executable)
@@ -503,5 +549,46 @@ public enum UpdateService {
         let out = String(data: outData, encoding: .utf8) ?? ""
         let err = String(data: errData, encoding: .utf8) ?? ""
         return (p.terminationStatus, out, err)
+    }
+}
+
+/// Reports download progress (whole percent, throttled to >= 2% steps) for the
+/// async `URLSession.download(for:delegate:)` call. The async API still moves
+/// the finished file and returns its URL; this delegate only observes progress.
+private final class DownloadProgressDelegate: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
+    private let onProgress: @Sendable (Int) -> Void
+    private let lock = NSLock()
+    private var lastReported = -1
+
+    init(onProgress: @escaping @Sendable (Int) -> Void) {
+        self.onProgress = onProgress
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        downloadTask: URLSessionDownloadTask,
+        didFinishDownloadingTo location: URL
+    ) {
+        // Completion is delivered through the async download(for:) return value.
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        downloadTask: URLSessionDownloadTask,
+        didWriteData bytesWritten: Int64,
+        totalBytesWritten: Int64,
+        totalBytesExpectedToWrite: Int64
+    ) {
+        guard totalBytesExpectedToWrite > 0 else { return }
+        let percent = min(100, Int(Double(totalBytesWritten) / Double(totalBytesExpectedToWrite) * 100))
+        lock.lock()
+        let shouldReport = percent >= lastReported + 2 || (percent == 100 && lastReported != 100)
+        if shouldReport {
+            lastReported = percent
+        }
+        lock.unlock()
+        if shouldReport {
+            onProgress(percent)
+        }
     }
 }

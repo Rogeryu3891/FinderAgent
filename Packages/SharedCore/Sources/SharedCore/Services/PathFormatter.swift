@@ -29,8 +29,11 @@ public enum PathFormatter {
 
     public static func aiReference(_ path: String, prefix: String = "@") -> String {
         let cleaned = cleanPath(path)
-        if cleaned.contains(where: { $0.isWhitespace }) {
-            return "\(prefix)\"\(cleaned)\""
+        if cleaned.contains(where: { $0.isWhitespace }) || cleaned.contains("\"") {
+            // Quote the path, escaping any embedded double quotes so the
+            // reference survives paths like `/tmp/say "hi".txt` intact.
+            let escaped = cleaned.replacingOccurrences(of: "\"", with: "\\\"")
+            return "\(prefix)\"\(escaped)\""
         }
         return "\(prefix)\(cleaned)"
     }

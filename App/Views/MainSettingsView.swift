@@ -290,9 +290,13 @@ private struct GeneralTab: View {
 }
 
 private func localizedUpdateStage(_ stage: String, lang: AppLanguage) -> String {
+    if stage.hasPrefix("downloading") {
+        // "downloading" or "downloading 42%"
+        let percent = stage.dropFirst("downloading".count).trimmingCharacters(in: .whitespaces)
+        let suffix = percent.isEmpty ? "" : " \(percent)"
+        return L10n.t(lang, zh: "正在下载 GitHub Release 安装包...\(suffix)", en: "Downloading GitHub Release DMG...\(suffix)")
+    }
     switch stage {
-    case "downloading":
-        return L10n.t(lang, zh: "正在下载 GitHub Release 安装包...", en: "Downloading GitHub Release DMG...")
     case "verifying_sha256":
         return L10n.t(lang, zh: "正在校验 SHA-256...", en: "Verifying SHA-256 checksum...")
     case "extracting":

@@ -445,4 +445,63 @@ struct SharedCoreTests {
         #expect(md.contains("Reached total Markdown output limit"))
         #expect(!md.contains("exceeds limit"))
     }
+
+    @Test("PathFormatter aiReference quotes paths and escapes embedded double quotes")
+    func aiReferenceQuoteEscaping() {
+        #expect(PathFormatter.aiReference("/tmp/plain.txt") == "@/tmp/plain.txt")
+        #expect(PathFormatter.aiReference("/tmp/say \"hi\".txt") == "@\"/tmp/say \\\"hi\\\".txt\"")
+        #expect(PathFormatter.aiReference("/tmp/my dir/a.txt") == "@\"/tmp/my dir/a.txt\"")
+    }
+
+    @Test("ExecutableResolver discovers nvm node bin directories newest-first and includes version-manager paths")
+    func nvmBinDiscoveryAndVersionManagerPaths() throws {
+        let home = FileManager.default.temporaryDirectory
+            .appendingPathComponent("FinderAgentNvm-\(UUID().uuidString)", isDirectory: true)
+        let base = home.appendingPathComponent(".nvm/versions/node", isDirectory: true)
+        for v in ["v18.20.3", "v20.11.1", "v9.9.9"] {
+            try FileManager.default.createDirectory(
+                at: base.appendingPathComponent("\(v)/bin", isDirectory: true),
+                withIntermediateDirectories: true
+            )
+        }
+        defer { try? FileManager.default.removeItem(at: home) }
+
+        let dirs = ExecutableResolver.nvmNodeBinDirectories(home: home.path)
+        #expect(dirs.count == 3)
+        // Numeric (not lexicographic) ordering: v20 > v18 > v9
+        #expect(dirs.first?.hasSuffix("v20.11.1/bin") == true)
+        #expect(dirs.last?.hasSuffix("v9.9.9/bin") == true)
+
+        let searchDirs = ExecutableResolver.defaultSearchDirectories()
+        #expect(searchDirs.contains { $0.hasSuffix("/.volta/bin") })
+        #expect(searchDirs.contains { $0.hasSuffix("/.asdf/shims") })
+        // System fallbacks stay at the end of the search order.
+        #expect(searchDirs.last == "/bin")
+    }
+
+    @Test("ConfigStore skips rewriting an identical mirror config")
+    func mirrorWriteSkippedWhenUnchanged() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("FinderAgentMirrorSkip-\(UUID().uuidString)", isDirectory: true)
+        let mirror = root.appendingPathComponent("mirror/config.json")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let store = ConfigStore(primaryDirectory: root.appendingPathComponent("primary", isDirectory: true), mirrorConfigURL: mirror)
+        var cfg = AppConfig.default
+        cfg.language = .en
+        let first = try store.save(cfg, notifyExtension: false)
+        #expect(first.syncedMirror)
+
+        // Stamp the mirror with a sentinel mtime; an identical re-save must not rewrite it.
+        let sentinel = Date(timeIntervalSince1970: 1_600_000_000)
+        try FileManager.default.setAttributes([.modificationDate: sentinel], ofItemAtPath: mirror.path)
+
+        let reloaded = store.load()
+        let second = try store.save(reloaded, notifyExtension: false)
+        #expect(second.syncedMirror)
+        let mtime = try #require(
+            FileManager.default.attributesOfItem(atPath: mirror.path)[.modificationDate] as? Date
+        )
+        #expect(abs(mtime.timeIntervalSince(sentinel)) < 1)
+    }
 }

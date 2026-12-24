@@ -54,7 +54,7 @@ public enum ExecutableResolver {
 
     public static func defaultSearchDirectories() -> [String] {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
-        return [
+        var dirs = [
             "\(home)/.local/bin",
             "/opt/homebrew/bin",
             "/opt/homebrew/sbin",
@@ -62,9 +62,39 @@ public enum ExecutableResolver {
             "\(home)/.npm-global/bin",
             "\(home)/.bun/bin",
             "\(home)/.cargo/bin",
-            "/usr/bin",
-            "/bin"
+            // Node version managers: npm-global CLIs like `claude`, `gemini`,
+            // and `codex` commonly live here instead of a static bin directory.
+            "\(home)/.volta/bin",
+            "\(home)/.asdf/shims",
+            "\(home)/.local/share/mise/shims",
+            "\(home)/Library/pnpm",
+            "\(home)/.local/share/fnm/aliases/default/bin",
+            "\(home)/Library/Application Support/fnm/aliases/default/bin"
         ]
+        dirs.append(contentsOf: nvmNodeBinDirectories(home: home))
+        dirs.append("/usr/bin")
+        dirs.append("/bin")
+        return dirs
+    }
+
+    /// nvm installs each Node toolchain (and its npm-global CLIs) under
+    /// `~/.nvm/versions/node/vX.Y.Z/bin`. Newest versions are searched first,
+    /// matching what a fresh login shell would most likely have active.
+    static func nvmNodeBinDirectories(home: String) -> [String] {
+        let base = "\(home)/.nvm/versions/node"
+        guard let entries = try? FileManager.default.contentsOfDirectory(atPath: base) else {
+            return []
+        }
+        return entries
+            .filter { $0.hasPrefix("v") }
+            .sorted { lhs, rhs in
+                nodeVersionComponents(rhs).lexicographicallyPrecedes(nodeVersionComponents(lhs))
+            }
+            .map { "\(base)/\($0)/bin" }
+    }
+
+    static func nodeVersionComponents(_ raw: String) -> [Int] {
+        raw.dropFirst().split(separator: ".").map { Int($0) ?? 0 }
     }
 
     public static func resolveExecutable(_ command: String) -> String? {

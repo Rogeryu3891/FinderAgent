@@ -39,9 +39,10 @@ final class AppState: ObservableObject {
     let dispatcher: AgentDispatcher
 
     private let configLoadedCleanly: Bool
-    private let cachedAdHocSigned: Bool
+    private var cachedAdHocSigned: Bool
     private var lastNotifiedTag: String?
     private nonisolated(unsafe) var updateTimer: Timer?
+    private nonisolated(unsafe) var diagnosticsTimer: Timer?
     private var updateCheckTask: Task<Void, Never>?
     private var updateCheckGeneration = 0
     private var persistDebounceWork: DispatchWorkItem?
@@ -50,9 +51,9 @@ final class AppState: ObservableObject {
     private var templateRescanWork: DispatchWorkItem?
 
     init() {
-        self.currentAppVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.26"
-        self.cachedAdHocSigned = AgentDispatcher.isAdHocSigned()
-        self.isCurrentBuildAdHocSigned = self.cachedAdHocSigned
+        self.currentAppVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.30"
+        // SecStaticCode signing checks hit the disk; computed off-main below.
+        self.cachedAdHocSigned = false
         self.dispatcher = AgentDispatcher(configStore: configStore)
         self.configStore.ensureDirectories()
 
@@ -108,14 +109,42 @@ final class AppState: ObservableObject {
         refreshDiagnostics()
         startTemplatesWatcher()
         setupAutoUpdateChecks()
+        setupPeriodicDiagnosticsRefresh()
         DispatchQueue.global(qos: .utility).async {
             ConfigStore.purgeStaleRequests()
+        }
+        let stateRef = self
+        Task.detached(priority: .utility) {
+            let adHoc = AgentDispatcher.isAdHocSigned()
+            await MainActor.run {
+                stateRef.cachedAdHocSigned = adHoc
+                stateRef.isCurrentBuildAdHocSigned = adHoc
+                if !stateRef.isAccessibilityGranted {
+                    let wasGrantedBefore = UserDefaults.standard.bool(forKey: "FinderAgent.wasAccessibilityGranted")
+                    stateRef.needsAccessibilityRegrantAfterUpdate = wasGrantedBefore && adHoc
+                }
+            }
         }
     }
 
     deinit {
         templateWatcher?.cancel()
         updateTimer?.invalidate()
+        diagnosticsTimer?.invalidate()
+    }
+
+    /// Agents with `autoHideIfMissing` depend on `availableAgentIDs`, which used
+    /// to refresh only at launch or when the settings window appeared. Re-scan
+    /// periodically so a CLI installed later shows up without reopening Settings.
+    private func setupPeriodicDiagnosticsRefresh() {
+        diagnosticsTimer?.invalidate()
+        let timer = Timer.scheduledTimer(withTimeInterval: 600, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.refreshDiagnostics()
+            }
+        }
+        timer.tolerance = 60
+        diagnosticsTimer = timer
     }
 
     private func setupAutoUpdateChecks() {
@@ -126,12 +155,15 @@ final class AppState: ObservableObject {
             }
         }
         updateTimer?.invalidate()
-        updateTimer = Timer.scheduledTimer(withTimeInterval: 6 * 3600, repeats: true) { [weak self] _ in
+        let timer = Timer.scheduledTimer(withTimeInterval: 6 * 3600, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self, self.config.autoCheckUpdates else { return }
                 self.checkForUpdates(userInitiated: false)
             }
         }
+        // A 6-hour check doesn't need exact firing; let the OS coalesce wakeups.
+        timer.tolerance = 300
+        updateTimer = timer
     }
 
     func checkForUpdates(userInitiated: Bool) {

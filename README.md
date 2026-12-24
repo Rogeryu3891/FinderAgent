@@ -6,7 +6,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Rogeryu3891/FinderAgent/releases/latest">Download Latest Release (v0.22)</a> ·
+  <a href="https://github.com/Rogeryu3891/FinderAgent/releases/latest">Download Latest Release</a> ·
   <a href="#features">Features</a> ·
   <a href="#installation">Installation</a> ·
   <a href="#build-from-source">Build from Source</a>
@@ -74,9 +74,9 @@ Right-click any **file, folder, or blank folder space** → **Send to AI Agent**
 ## Installation
 
 ### Download Prebuilt Release (Apple Silicon)
-1. Download `FinderAgent-0.22-arm64.dmg` from the [Releases page](https://github.com/Rogeryu3891/FinderAgent/releases/latest).
+1. Download the latest `FinderAgent-x.y-arm64.dmg` from the [Releases page](https://github.com/Rogeryu3891/FinderAgent/releases/latest).
 2. Open the DMG and drag **`FinderAgent.app`** into **`Applications`**.
-3. Because v0.22 is ad-hoc signed (not Apple notarized yet), remove the macOS quarantine flag once in Terminal:
+3. Because releases are ad-hoc signed (not Apple notarized yet), remove the macOS quarantine flag once in Terminal:
    ```zsh
    xattr -cr /Applications/FinderAgent.app
    ```
@@ -119,7 +119,7 @@ open /Applications/FinderAgent.app
 Package a `.dmg` release locally:
 
 ```zsh
-./scripts/package_dmg.sh 0.22
+./scripts/package_dmg.sh "$(cat VERSION)"
 ```
 
 Run unit tests:

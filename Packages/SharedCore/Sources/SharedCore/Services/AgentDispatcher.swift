@@ -298,6 +298,21 @@ public final class AgentDispatcher {
             expectedChangeCount = copyToClipboard(pasteText)
         }
 
+        // A cold-launched AI app (Claude/ChatGPT) can take several seconds before
+        // its chat input exists; pasting into a frontmost-but-windowless app is
+        // lost. Poll longer on cold launch and require an on-screen window.
+        let wasRunning: Bool = {
+            if let bundleID = Bundle(url: appURL)?.bundleIdentifier {
+                return !NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).isEmpty
+            }
+            let target = appURL.standardizedFileURL
+            return NSWorkspace.shared.runningApplications.contains {
+                $0.bundleURL?.standardizedFileURL == target
+            }
+        }()
+        let maxPollAttempts = wasRunning ? 15 : 80
+        let settleDelay: TimeInterval = wasRunning ? 0.08 : 0.35
+
         if agent.autoPaste {
             let openConfig = NSWorkspace.OpenConfiguration()
             openConfig.activates = true
@@ -348,8 +363,8 @@ public final class AgentDispatcher {
                         }
 
                         let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
-                        if frontPID == targetPID {
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+                        if frontPID == targetPID, Self.appHasOnScreenWindow(pid: targetPID) {
+                            DispatchQueue.main.asyncAfter(deadline: .now() + settleDelay) {
                                 guard NSWorkspace.shared.frontmostApplication?.processIdentifier == targetPID,
                                       NSPasteboard.general.changeCount == expectedChangeCount,
                                       Self.isAccessibilityTrusted() else {
@@ -370,11 +385,11 @@ public final class AgentDispatcher {
                             return
                         }
 
-                        if attempt == 0 || attempt == 5 {
+                        if attempt == 0 || attempt == 5 || (attempt > 0 && attempt % 20 == 0) {
                             runningApp.activate(options: [.activateAllWindows])
                         }
 
-                        if attempt < 15 {
+                        if attempt < maxPollAttempts {
                             DispatchQueue.main.asyncAfter(deadline: .now() + 0.10) {
                                 pollAndPaste(attempt: attempt + 1)
                             }
@@ -393,10 +408,35 @@ public final class AgentDispatcher {
                 }
             }
         } else {
-            let targetURLs = paths.map { URL(fileURLWithPath: $0) }
-            NSWorkspace.shared.open(targetURLs, withApplicationAt: appURL, configuration: NSWorkspace.OpenConfiguration())
+            // Chat apps don't register the selected files' document types, so
+            // open(_:withApplicationAt:) can fail without even activating the
+            // app. Just activate it; the reference is already on the clipboard.
+            let openConfig = NSWorkspace.OpenConfiguration()
+            openConfig.activates = true
+            NSWorkspace.shared.openApplication(at: appURL, configuration: openConfig, completionHandler: nil)
             let suffix = agent.alsoCopyReference ? L10n.t(lang, zh: "（@路径已拷贝到剪贴板）", en: " (@path copied)") : ""
-            notify(config, title: L10n.t(lang, zh: "已发送到 \(agentName)", en: "Sent to \(agentName)"), body: "\(PathFormatter.fileName(paths.first ?? workingDir))\(suffix)")
+            notify(config, title: L10n.t(lang, zh: "已切换到 \(agentName)", en: "Switched to \(agentName)"), body: "\(PathFormatter.fileName(paths.first ?? workingDir))\(suffix)")
+        }
+    }
+
+    /// True when `pid` owns at least one ordinary on-screen window (layer 0).
+    /// Window names are not requested, so this needs no extra permissions.
+    static func appHasOnScreenWindow(pid: pid_t) -> Bool {
+        guard let infoList = CGWindowListCopyWindowInfo(
+            [.optionOnScreenOnly, .excludeDesktopElements],
+            kCGNullWindowID
+        ) as? [[String: Any]] else {
+            return false
+        }
+        return infoList.contains { info in
+            guard let ownerPID = info[kCGWindowOwnerPID as String] as? pid_t,
+                  ownerPID == pid else {
+                return false
+            }
+            if let layer = info[kCGWindowLayer as String] as? Int, layer != 0 {
+                return false
+            }
+            return true
         }
     }
 
