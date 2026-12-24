@@ -51,6 +51,20 @@ jobs:
           chmod +x scripts/build_local.sh scripts/package_dmg.sh
           ./scripts/package_dmg.sh "${{ steps.ver.outputs.version }}"
 
+      - name: Extract release notes from CHANGELOG
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${{ steps.ver.outputs.version }}"
+          awk -v ver="$version" '
+            $0 ~ "^## v"ver"([[:space:]]|$)" { flag = 1; next }
+            /^## / && flag { exit }
+            flag { print }
+          ' CHANGELOG.md > release_notes.md || true
+          if [[ ! -s release_notes.md ]]; then
+            echo "::warning::No CHANGELOG.md section found for v$version; the release body will rely on auto-generated notes."
+          fi
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
@@ -58,4 +72,6 @@ jobs:
           files: |
             dist/*.dmg
             dist/*.sha256
+          body_path: release_notes.md
+          # Appends an auto-generated commit/PR summary after the CHANGELOG body.
           generate_release_notes: true
