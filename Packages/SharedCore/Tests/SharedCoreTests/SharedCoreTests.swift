@@ -499,9 +499,8 @@ struct SharedCoreTests {
         let reloaded = store.load()
         let second = try store.save(reloaded, notifyExtension: false)
         #expect(second.syncedMirror)
-        let mtime = try #require(
-            FileManager.default.attributesOfItem(atPath: mirror.path)[.modificationDate] as? Date
-        )
+        let attrs = try FileManager.default.attributesOfItem(atPath: mirror.path)
+        let mtime = try #require(attrs[.modificationDate] as? Date)
         #expect(abs(mtime.timeIntervalSince(sentinel)) < 1)
     }
 }
