@@ -50,7 +50,7 @@ final class AppState: ObservableObject {
     private var templateRescanWork: DispatchWorkItem?
 
     init() {
-        self.currentAppVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.25"
+        self.currentAppVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.26"
         self.cachedAdHocSigned = AgentDispatcher.isAdHocSigned()
         self.isCurrentBuildAdHocSigned = self.cachedAdHocSigned
         self.dispatcher = AgentDispatcher(configStore: configStore)
