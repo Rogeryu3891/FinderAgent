@@ -45,6 +45,8 @@ final class ExtensionState: @unchecked Sendable {
     private var observersInstalled = false
     private let volumeQueue = DispatchQueue(label: "com.finderagent.FinderSync.volumes", qos: .utility)
     private var pendingVolumeRefresh: DispatchWorkItem?
+    private var pendingRebindWork: DispatchWorkItem?
+    private var lastMountSignature: [String: String] = [:]
     private var lastDiagnosticsWrite: Date = .distantPast
     private let diagnosticsThrottleInterval: TimeInterval = 30.0
     private var monitoredRootsCount: Int = 1
@@ -218,12 +220,15 @@ final class ExtensionState: @unchecked Sendable {
         let wsCenter = NSWorkspace.shared.notificationCenter
         for name in [
             NSWorkspace.didMountNotification,
-            NSWorkspace.didUnmountNotification,
-            NSWorkspace.didWakeNotification
+            NSWorkspace.didWakeNotification,
+            NSWorkspace.screensDidWakeNotification
         ] {
             wsCenter.addObserver(forName: name, object: nil, queue: nil) { [weak self] _ in
-                self?.scheduleVolumeRefresh(delay: 0.5)
+                self?.scheduleVolumeRefresh(delay: 0.5, forceRebind: true)
             }
+        }
+        wsCenter.addObserver(forName: NSWorkspace.didUnmountNotification, object: nil, queue: nil) { [weak self] _ in
+            self?.scheduleVolumeRefresh(delay: 0.5, forceRebind: false)
         }
 
         DistributedNotificationCenter.default().addObserver(
@@ -241,34 +246,57 @@ final class ExtensionState: @unchecked Sendable {
     /// sleeping SMB/NFS shares), eliminating the cold-start race on external/SMB
     /// volumes. Also pre-warms the config cache off-main.
     func ensureMonitoredDirectories() {
-        let roots = Self.mountedRoots()
+        let snapshot = Self.mountedSnapshot()
         lock.lock()
-        monitoredRootsCount = roots.count
+        monitoredRootsCount = snapshot.roots.count
+        lastMountSignature = snapshot.signature
         lock.unlock()
 
         let controller = FIFinderSyncController.default()
-        if (controller.directoryURLs ?? []) != roots {
-            controller.directoryURLs = roots
+        if (controller.directoryURLs ?? []) != snapshot.roots {
+            controller.directoryURLs = snapshot.roots
         }
-        logger.notice("Monitoring \(roots.count, privacy: .public) roots (sync init): \(roots.map(\.path).sorted().joined(separator: ", "), privacy: .public)")
+        logger.notice("Monitoring \(snapshot.roots.count, privacy: .public) roots (sync init): \(snapshot.roots.map(\.path).sorted().joined(separator: ", "), privacy: .public)")
 
         reloadConfigAsync(force: false)
     }
 
-    private func scheduleVolumeRefresh(delay: TimeInterval) {
+    private func scheduleVolumeRefresh(delay: TimeInterval, forceRebind: Bool) {
         lock.lock()
         pendingVolumeRefresh?.cancel()
         let work = DispatchWorkItem { [weak self] in
-            let roots = Self.mountedRoots()
-            self?.lock.lock()
-            self?.monitoredRootsCount = roots.count
-            self?.lock.unlock()
+            guard let self else { return }
+            let snapshot = Self.mountedSnapshot()
+            self.lock.lock()
+            let fsidChanged = (snapshot.signature != self.lastMountSignature)
+            self.lastMountSignature = snapshot.signature
+            self.monitoredRootsCount = snapshot.roots.count
+            self.lock.unlock()
+
             DispatchQueue.main.async {
+                self.pendingRebindWork?.cancel()
+                self.pendingRebindWork = nil
+
                 let controller = FIFinderSyncController.default()
-                if (controller.directoryURLs ?? []) != roots {
-                    controller.directoryURLs = roots
+                let current = controller.directoryURLs ?? []
+                let needsTwoStepRebind = (forceRebind || fsidChanged) && snapshot.roots.count > 1
+
+                if needsTwoStepRebind {
+                    // When an SMB/external volume disconnects and remounts at the exact
+                    // same path (e.g. /Volumes/SSD), Finder detaches the old vnode watch
+                    // and ignores identical directoryURLs assignments. Briefly resetting
+                    // to "/" then re-applying `roots` forces Finder to re-bind the new mount.
+                    controller.directoryURLs = [URL(fileURLWithPath: "/")]
+                    let rebind = DispatchWorkItem {
+                        FIFinderSyncController.default().directoryURLs = snapshot.roots
+                        logger.notice("Rebound \(snapshot.roots.count, privacy: .public) roots (fsidChanged=\(fsidChanged, privacy: .public)): \(snapshot.roots.map(\.path).sorted().joined(separator: ", "), privacy: .public)")
+                    }
+                    self.pendingRebindWork = rebind
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: rebind)
+                } else if current != snapshot.roots {
+                    controller.directoryURLs = snapshot.roots
+                    logger.notice("Monitoring \(snapshot.roots.count, privacy: .public) roots: \(snapshot.roots.map(\.path).sorted().joined(separator: ", "), privacy: .public)")
                 }
-                logger.notice("Monitoring \(roots.count, privacy: .public) roots: \(roots.map(\.path).sorted().joined(separator: ", "), privacy: .public)")
             }
         }
         pendingVolumeRefresh = work
@@ -279,12 +307,14 @@ final class ExtensionState: @unchecked Sendable {
     /// Uses getmntinfo(MNT_NOWAIT), which returns the kernel's cached mount table
     /// and never blocks on a sleeping / unreachable SMB or NFS server (unlike
     /// FileManager.mountedVolumeURLs with resource keys).
-    static func mountedRoots() -> Set<URL> {
+    /// Also captures `f_fsid` per mount so same-path SMB remounts are detected.
+    static func mountedSnapshot() -> (roots: Set<URL>, signature: [String: String]) {
         var roots: Set<URL> = [URL(fileURLWithPath: "/")]
+        var signature: [String: String] = [:]
         var buffer: UnsafeMutablePointer<statfs>?
         let count = getmntinfo(&buffer, MNT_NOWAIT)
         guard count > 0, let buffer else {
-            return roots
+            return (roots, signature)
         }
 
         let dontBrowse = UInt32(MNT_DONTBROWSE)
@@ -307,8 +337,13 @@ final class ExtensionState: @unchecked Sendable {
                 continue
             }
             roots.insert(URL(fileURLWithPath: mountPoint, isDirectory: true))
+            signature[mountPoint] = "\(entry.f_fsid.val.0):\(entry.f_fsid.val.1)"
         }
-        return roots
+        return (roots, signature)
+    }
+
+    static func mountedRoots() -> Set<URL> {
+        mountedSnapshot().roots
     }
 }
 
